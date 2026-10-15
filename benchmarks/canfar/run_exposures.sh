@@ -65,9 +65,9 @@ for OBSID in "$@"; do
     # Keep the interrupted attempt's record, drop its unrenamed partial mask, and
     # record this attempt's start: the driver overwrites run.json in place.
     CMD="cp -n $OUT/$OBSID.run.json $OUT/$OBSID.$WM_KEEP_RECORD; rm -f $OUT/.$OBSID.mask.fits.fz.wm-tmp-*;"
-    CMD="$CMD {py} benchmarks/canfar/process_exposure.py $OBSID --out $OUT --workers $WM_CPU"
+    CMD="$CMD {py} -m benchmarks.canfar.process_exposure $OBSID --out $OUT --workers $WM_CPU"
     CANFAR_BIN="${CANFAR_BIN:-canfar}" \
-        nohup pixi run python benchmarks/canfar/pod_ship.py benchmarks/canfar/pod_run.py \
+        nohup pixi run python -m benchmarks.canfar.pod_ship benchmarks/canfar/pod_run.py \
         --name "wm-ns-$OBSID" --cpu "$WM_CPU" --ram "$WM_RAM" --wait "$WM_WAIT" \
         --env "WM_TREE=$WM_TREE" \
         --env "WM_TREE_ORIGIN=$WM_TREE_ORIGIN" \

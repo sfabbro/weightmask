@@ -9,16 +9,14 @@ is not part of ``pixi run test``.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import subprocess
 import sys
-import json
 
-try:
-    from .release_evidence import git_commit, sha256, utc_now, write_manifest
-except ImportError:
-    from release_evidence import git_commit, sha256, utc_now, write_manifest
+from benchmarks.release_evidence import git_commit, sha256, utc_now, write_manifest
+from weightmask.config import default_config_sha256
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_DATA = os.path.join("benchmark_data", "megacam", "perf")
@@ -135,14 +133,13 @@ def _write(path, lines):
 
 
 def _evidence(version, command, status, data_ids):
-    config = os.path.join(ROOT, "weightmask.yml")
     input_manifest = os.path.join(ROOT, INPUT_MANIFEST)
     return {
         "schema": "weightmask.release-evidence.v1",
         "status": status,
         "version": version,
         "commit_sha": git_commit(ROOT),
-        "config_sha": sha256(config) if os.path.isfile(config) else "",
+        "config_sha": default_config_sha256(),
         "input_manifest_sha": sha256(input_manifest) if os.path.isfile(input_manifest) else "",
         "input_sha": sha256(input_manifest) if os.path.isfile(input_manifest) else "",
         "manifest_sha": sha256(input_manifest) if os.path.isfile(input_manifest) else "",
@@ -206,7 +203,8 @@ def _score(data_dir, out_dir, failures, notes, workers=4):
     code, text = _run(
         [
             sys.executable,
-            "benchmarks/score_trail_truth.py",
+            "-m",
+            "benchmarks.score_trail_truth",
             "--detector",
             "streaks",
             "--apply-persistence",
@@ -230,7 +228,8 @@ def _inject(exposure, hdu, out_dir, failures, notes):
     code, _text = _run(
         [
             sys.executable,
-            "benchmarks/streak_inject.py",
+            "-m",
+            "benchmarks.streak_inject",
             exposure,
             "--hdu",
             str(hdu),
@@ -273,7 +272,8 @@ def _cosmics(exposure, hdu, out_dir, failures, notes):
     code, _text = _run(
         [
             sys.executable,
-            "benchmarks/cr_faint_curves.py",
+            "-m",
+            "benchmarks.cr_faint_curves",
             exposure,
             "--hdu",
             str(hdu),
@@ -315,7 +315,8 @@ def _perf(exposure, out_dir, failures, notes):
     code, text = _run(
         [
             sys.executable,
-            "benchmarks/perf_megacam.py",
+            "-m",
+            "benchmarks.perf_megacam",
             "--exposure-file",
             exposure,
             "--hdu-limit",

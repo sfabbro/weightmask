@@ -187,7 +187,7 @@ def test_gate_uses_fixture_paths_unless_data_directory_is_explicit(tmp_path, rel
     out = tmp_path / "output/science-gate.md"
 
     def run_score(command):
-        return scorer.main(["--fixture", str(fixture_path), "--config", str(config), *command[2:]]), ""
+        return scorer.main(["--fixture", str(fixture_path), "--config", str(config), *command[3:]]), ""
 
     with (
         patch.object(science_gate, "ROOT", str(tmp_path)),

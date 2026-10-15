@@ -42,7 +42,7 @@ per-component boundary into a footprint.
 
 Usage
 -----
-    {py} benchmarks/star_trail_veto_window.py [options]
+    {py} -m benchmarks.star_trail_veto_window [options]
 
     --size N                 frame side in pixels (default 1024; the family
                              estimator needs the room -- at 512 the fixture
@@ -68,33 +68,22 @@ import os
 import sys
 import time
 
+import fitsio
 import numpy as np
 import yaml
+from astropy.io import fits
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-try:
-    from production_inputs import capture_detector_inputs
-    from streak_inject import apply_overrides
-    from streak_nonsidereal_acceptance import render_chain, render_trail, synthetic_frame
-except ImportError:  # pragma: no cover - the package layout
-    from benchmarks.production_inputs import capture_detector_inputs  # type: ignore[no-redef]
-    from benchmarks.streak_inject import apply_overrides  # type: ignore[no-redef]
-    from benchmarks.streak_nonsidereal_acceptance import (  # type: ignore[no-redef]
-        render_chain,
-        render_trail,
-        synthetic_frame,
-    )
-
-from weightmask.streaks import (  # noqa: E402
-    _angular_distance_deg,
-    _component_geometry,
-    _drop_star_trail_family_components,
-    _label_components,
-    detect_streaks,
-    frame_trail_family,
+from benchmarks._internals import (
+    angular_distance_deg,
+    component_geometry,
+    drop_star_trail_family_components,
+    label_components,
 )
+from benchmarks.production_inputs import capture_detector_inputs
+from benchmarks.streak_inject import apply_overrides
+from benchmarks.streak_nonsidereal_acceptance import render_chain, render_trail, synthetic_frame
+from weightmask.config import default_config_text
+from weightmask.streaks import detect_streaks, frame_trail_family
 
 PARALLEL_MULTIPLES = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 6.0, 8.0)
 ANGLE_OFFSETS = (0.0, 5.0, 9.0, 11.0, 15.0, 30.0, 90.0)
@@ -116,11 +105,11 @@ def _component_of(body, angle_deg):
     its own, so a per-segment length is what it acts on, while the span reported
     here is the whole chain's extent.
     """
-    components = _label_components(body)
+    components = label_components(body)
     if components is None:
         return None
     labeled, n_components, _sizes = components
-    geometry = _component_geometry(labeled, n_components)
+    geometry = component_geometry(labeled, n_components)
     lengths = np.asarray(geometry["length_px"][1:], dtype=np.float64)
     ys, xs = np.nonzero(body)
     theta = np.radians(float(angle_deg))
@@ -140,7 +129,7 @@ def probe(body, family, veto_cfg, *, angle_deg, kind, label, length=None, gap_fa
     geometry = _component_of(body, angle_deg)
     if geometry is None:
         raise ValueError("an empty body has nothing to probe")
-    kept, dropped = _drop_star_trail_family_components(body, family, veto_cfg, min_pixels=24)
+    kept, dropped = drop_star_trail_family_components(body, family, veto_cfg, min_pixels=24)
     family_length = float(family["length_px"])
     row = {
         "kind": kind,
@@ -157,7 +146,7 @@ def probe(body, family, veto_cfg, *, angle_deg, kind, label, length=None, gap_fa
         "largest_length_multiple": round(geometry["largest_length_px"] / family_length, 2),
         "size_px": geometry["size"],
         "components": geometry["components"],
-        "angle_offset_deg": round(abs(float(_angular_distance_deg(geometry["angle_deg"], family["angle_deg"]))), 2),
+        "angle_offset_deg": round(abs(float(angular_distance_deg(geometry["angle_deg"], family["angle_deg"]))), 2),
         "dropped_components": int(dropped["components"]),
         "dropped_px": int(dropped["px"]),
         "dropped": bool(dropped["components"] > 0),
@@ -410,8 +399,6 @@ def main(argv=None):
     parser.add_argument("--out", default="")
     options = parser.parse_args(argv)
 
-    from astropy.io import fits
-
     size = int(options.size)
     shape = (size, size)
     angle_deg = float(options.trail_angle)
@@ -428,14 +415,10 @@ def main(argv=None):
     flat = None
     if options.flat:
         # The primary HDU, which is what a single-chip flat carries.
-        import fitsio
-
         flat = np.asarray(fitsio.read(options.flat, ext=0), dtype=np.float32)
     header = fits.Header({"NAXIS": 2, "SATURATE": 65535.0, "EXPTIME": 60.0, "GAIN": 1.6, "RDNOISE": 5.0})
 
-    with open("weightmask.yml") as handle:
-        config = yaml.safe_load(handle)
-    config = apply_overrides(config, options.set)
+    config = apply_overrides(yaml.safe_load(default_config_text()), options.set)
     streak_cfg = dict(config["streak_masking"])
     veto_cfg = dict(streak_cfg["star_trail_veto"])
     if not veto_cfg.get("enable", False):
@@ -484,7 +467,7 @@ def main(argv=None):
 
     for kind, title in (
         ("satellite-parallel", "a satellite parallel to the field's own trails"),
-        ("satellite-offset", f"the same trail at 2.0x, rotated away from the family angle"),
+        ("satellite-offset", "the same trail at 2.0x, rotated away from the family angle"),
     ):
         print(f"\n=== {title} ===", flush=True)
         print(f"{'cell':18s} {'geometric':>18s} {'measured':>18s} {'off':>6s}  decision", flush=True)

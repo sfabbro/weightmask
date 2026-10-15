@@ -181,7 +181,7 @@ def test_exposure_time_script_help_works_in_pixi():
 
 def test_megacam_cli_help_exposes_release_protocol_controls():
     completed = subprocess.run(
-        _pixi_argv("python", "benchmarks/perf_megacam.py", "--help"),
+        _pixi_argv("python", "-m", "benchmarks.perf_megacam", "--help"),
         cwd=os.fspath(Path(__file__).resolve().parents[1]),
         capture_output=True,
         text=True,

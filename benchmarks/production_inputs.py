@@ -33,6 +33,8 @@ import io
 
 import numpy as np
 
+import weightmask.process as proc
+
 
 def _lookup_header(header, keys, default):
     values = keys if isinstance(keys, (list, tuple)) else [keys]
@@ -60,6 +62,7 @@ def production_gain_read_noise(header, config):
     read_default = variance.get("default_rdnoise", 0.0)
     gain_raw = _lookup_header(header, variance.get("gain_keyword", "GAIN"), gain_default)
     read_raw = _lookup_header(header, variance.get("rdnoise_keyword", "RDNOISE"), read_default)
+
     def coerce(raw, fallback, minimum, label):
         try:
             value = float(raw)
@@ -103,8 +106,6 @@ def capture_detector_inputs(sci, header, config, detector_prior=None, flat=None)
     which is the loud failure mode: a silently un-captured input would put the
     harness back on the non-production path without saying so.
     """
-    import weightmask.process as proc
-
     captured = {}
 
     def _capture(data_sub, bkg_rms_map, existing_mask, _streak_cfg):
@@ -131,8 +132,6 @@ def capture_detector_inputs(sci, header, config, detector_prior=None, flat=None)
 
 def capture_detector_calls(sci, header, config, detector_prior=None, flat=None, stop_after=None):
     """Run production and return immutable snapshots of detector call boundaries."""
-    import weightmask.process as proc
-
     calls = {name: [] for name in ("saturation", "cosmics", "objects", "streaks")}
     calls["order"] = []
     originals = {

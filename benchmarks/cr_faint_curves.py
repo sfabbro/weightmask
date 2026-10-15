@@ -12,9 +12,9 @@ when a single looser pass followed by the same morphology gate might reach the
 same completeness for less than half the cost. This benchmark is what decides it.
 
 Usage:
-    pixi run python benchmarks/cr_faint_curves.py <exposure.fits.fz> [--hdu N]
+    pixi run python -m benchmarks.cr_faint_curves <exposure.fits.fz> [--hdu N]
         [--seeds 1] [--out results.tsv] [--summary-only] [--config PATH]
-    pixi run python benchmarks/cr_faint_curves.py --normalized-residuals [--config PATH]
+    pixi run python -m benchmarks.cr_faint_curves --normalized-residuals [--config PATH]
 """
 
 import argparse
@@ -24,18 +24,20 @@ import sys
 import time
 from pathlib import Path
 
+import fitsio
 import numpy as np
 import yaml
+from scipy.ndimage import binary_dilation
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CONFIG = REPO_ROOT / "weightmask.yml"
-
-
-def load_config(path=DEFAULT_CONFIG):
-    return yaml.safe_load(Path(path).read_text())
+from benchmarks.production_inputs import capture_detector_calls, production_gain_read_noise
+from weightmask.config import default_config_text
 
 
-def load_shipped_sigclip(config_path=DEFAULT_CONFIG):
+def load_config(path=None):
+    return yaml.safe_load(Path(path).read_text() if path else default_config_text())
+
+
+def load_shipped_sigclip(config_path=None):
     return float(load_config(config_path)["cosmic_ray"]["sigclip"])
 
 
@@ -51,9 +53,11 @@ def inject(sci, sky, rms, rng, n_single=150, n_worm=60, gain=1.0, invalid_mask=N
     valid = np.isfinite(sci) & np.isfinite(sky) & np.isfinite(rms) & (rms > 0)
     if invalid_mask is not None:
         valid &= ~np.asarray(invalid_mask, dtype=bool)
+
     def deposit(amplitude, sigma):
         electrons = max(float(amplitude) * float(sigma) * gain, 0.0)
         return float(rng.poisson(electrons)) / gain
+
     interior = valid.copy()
     interior[:10] = interior[-10:] = False
     interior[:, :10] = interior[:, -10:] = False
@@ -65,9 +69,7 @@ def inject(sci, sky, rms, rng, n_single=150, n_worm=60, gain=1.0, invalid_mask=N
     for index in range(n_single):
         available = locations[~sampled_origins.ravel()[locations]]
         if not available.size:
-            rejected.extend(
-                {"kind": "single", "reason": "placement_failed"} for _ in range(n_single - index)
-            )
+            rejected.extend({"kind": "single", "reason": "placement_failed"} for _ in range(n_single - index))
             break
         y, x = np.unravel_index(rng.choice(available), sci.shape)
         sampled_origins[y, x] = True
@@ -118,8 +120,6 @@ def inject(sci, sky, rms, rng, n_single=150, n_worm=60, gain=1.0, invalid_mask=N
 
 
 def score(flag, truth_single, truth_worm, baseline=None):
-    from scipy.ndimage import binary_dilation
-
     near_any = binary_dilation(truth_single | truth_worm, iterations=1)
     tp_single = np.count_nonzero(flag & truth_single)
     tp_worm = np.count_nonzero(flag & truth_worm)
@@ -272,7 +272,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--seeds", type=int, default=1)
     parser.add_argument("--out", default=None)
-    parser.add_argument("--config", default=str(DEFAULT_CONFIG))
+    parser.add_argument("--config", help="config YAML; default: the packaged weightmask config")
     parser.add_argument("--summary-only", action="store_true")
     parser.add_argument("--normalized-residuals", action="store_true")
     args = parser.parse_args(argv)
@@ -289,8 +289,6 @@ def main(argv=None):
     if args.exposure is None:
         parser.error("exposure is required unless --normalized-residuals is used")
 
-    import fitsio
-
     base_cfg = load_config(args.config)
     cosmic_base = base_cfg["cosmic_ray"]
     exposure_id = os.path.basename(args.exposure).split(".")[0]
@@ -298,7 +296,6 @@ def main(argv=None):
     with fitsio.FITS(args.exposure, "r") as handle:
         sci = np.ascontiguousarray(handle[args.hdu].read().astype(np.float32))
         header = handle[args.hdu].read_header()
-    from production_inputs import capture_detector_calls, production_gain_read_noise
 
     gain, _read_noise = production_gain_read_noise(header, base_cfg)
     clean_calls = capture_detector_calls(sci, header, base_cfg, stop_after="cosmics")

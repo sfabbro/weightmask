@@ -12,32 +12,25 @@ a stable multi-seed floor.
 
 import contextlib
 import io
-import sys
 import unittest
-from pathlib import Path
 
 import numpy as np
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-if str(ROOT / "benchmarks") not in sys.path:
-    sys.path.insert(0, str(ROOT / "benchmarks"))
-
-from benchmarks.production_inputs import (  # noqa: E402
+from benchmarks.production_inputs import (
     capture_detector_inputs,
     production_gain_read_noise,
     streak_config,
 )
-from benchmarks.streak_inject import (  # noqa: E402
+from benchmarks.streak_inject import (
     inject_grid,
     inject_source_poisson,
     score_mask,
     scoreable_truth,
     trail_recall,
 )
-from weightmask.streaks import detect_streaks  # noqa: E402
+from weightmask.config import default_config_text
+from weightmask.streaks import detect_streaks
 
 SHAPE = (700, 700)
 CONTINUOUS_SPECS = [(400, 8.0, False), (400, 4.0, False)]
@@ -82,7 +75,7 @@ def synthetic_hdu(shape=SHAPE, seed=0, noise=5.0, sky=1000.0, n_stars=14):
 class TestStreakRecallFloor(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        config = yaml.safe_load(open("weightmask.yml"))
+        config = yaml.safe_load(default_config_text())
         cls.streak_cfg = dict(config["streak_masking"])
         cls.streak_cfg["enable"] = True
 

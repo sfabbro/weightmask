@@ -37,11 +37,11 @@ same exposure, same HDUs and same flags against the pre-change code:
 ```bash
 # reference: previous revision of the tree, same harness, separate output dir
 git worktree add /tmp/base HEAD          # or stash the changes
-(cd /tmp/base && pixi run python benchmarks/perf_megacam.py \
+(cd /tmp/base && pixi run python -m benchmarks.perf_megacam \
     --out-dir /tmp/base_out --tag ref --exposure-ids 1013719p --hdu-limit 2 --all-products)
 
 # current code, compared HDU by HDU against it
-pixi run python benchmarks/perf_megacam.py \
+pixi run python -m benchmarks.perf_megacam \
     --out-dir /tmp/new_out --tag ref --exposure-ids 1013719p --hdu-limit 2 --all-products \
     --compare-baseline /tmp/base_out
 ```
@@ -352,7 +352,7 @@ off, with the numbers.
 
 ### `cosmics` significance scaling (`cosmic_ray.sigclip`)
 
-`pixi run python benchmarks/cr_faint_curves.py --normalized-residuals` reads
+`pixi run python -m benchmarks.cr_faint_curves --normalized-residuals` reads
 `cosmic_ray.sigclip` from canonical `weightmask.yml` (or the file supplied with
 `--config`) and holds the same 1,000,000 standard-normal noise residuals and
 10,000 injected positive residuals from 3 to 12 sigma fixed while representing
@@ -527,7 +527,7 @@ populate it, point the same tool at a field that contains a trail -- the only ch
 is `--exposures`:
 
 ```bash
-pixi run python benchmarks/curate_trail_truth.py \
+pixi run python -m benchmarks.curate_trail_truth \
     --data-root <dir> --exposures <id>[,<id>...] --workers 6 \
     --out benchmarks/trail_truth/megacam_real_labels.json \
     --review-sheet benchmarks/trail_truth/megacam_real_labels.review.md

@@ -64,7 +64,7 @@ recorded for review but excluded from scoring.
 
 Usage
 -----
-    pixi run python benchmarks/curate_trail_truth.py \
+    pixi run python -m benchmarks.curate_trail_truth \
         --data-root benchmark_data/megacam/perf \
         --out benchmarks/trail_truth/megacam_real_trails.json \
         --review-sheet benchmarks/trail_truth/megacam_real_trails.review.md
@@ -87,11 +87,15 @@ import time
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 
+import fitsio
 import numpy as np
+import yaml
+from scipy import ndimage as ndi
 
-MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
-if MODULE_DIR not in sys.path:
-    sys.path.insert(0, MODULE_DIR)
+from benchmarks._internals import detect_streaks_houghpeaks
+from weightmask.background import estimate_background
+from weightmask.config import default_config_text
+from weightmask.streaks import detect_streaks
 
 #: MegaCam's 0.185"/pixel gives 5.194e-05 deg/pixel (the header CD value).  Used
 #: only to turn mosaic tolerances into pixels a reviewer can sanity-check.
@@ -100,7 +104,6 @@ DEG_PER_MOSAIC_PX = 5.194e-05
 DEFAULT_DATA_ROOT = os.path.join("benchmark_data", "megacam", "perf")
 DEFAULT_OUT = os.path.join("benchmarks", "trail_truth", "megacam_real_labels.json")
 DEFAULT_REVIEW_SHEET = os.path.join("benchmarks", "trail_truth", "megacam_real_labels.review.md")
-DEFAULT_CONFIG = "weightmask.yml"
 SCHEMA = "weightmask.trail_truth.v1"
 
 
@@ -124,7 +127,7 @@ def _angle_between(normals_a, normals_b) -> float:
     return float(math.degrees(math.acos(min(1.0, max(-1.0, dot)))))
 
 
-def _clip_line_to_shape(point, direction, shape):
+def clip_line_to_shape(point, direction, shape):
     """Clip an infinite line to the image rectangle. Returns None if outside."""
     h, w = shape
     x0, y0 = float(point[0]), float(point[1])
@@ -267,7 +270,7 @@ def longest_support_run(profile, threshold=4.0, max_gap_samples=5):
 
 def _independent_line_stats(data_sub, point, direction, shape, offsets=(25.0, 60.0), threshold=4.0):
     """Measure the ridge along a candidate line from the pixels, not from the mask."""
-    clipped = _clip_line_to_shape(point, direction, shape)
+    clipped = clip_line_to_shape(point, direction, shape)
     if clipped is None:
         return None
     (x0, y0), (x1, y1) = clipped
@@ -356,8 +359,6 @@ def _measure_candidate(mask, candidate_normal, candidate_offset, cx, cy, corrido
 
 def _components_from_mask(mask, min_px, max_components, min_elongation=1.0):
     """Measure every substantial, sufficiently elongated connected component."""
-    from scipy import ndimage as ndi
-
     labeled, count = ndi.label(mask)
     if count == 0:
         return []
@@ -443,13 +444,7 @@ def _dedupe_candidates(candidates, tol_px, tol_deg):
 
 def mine_hdu(job):
     """Mine one (exposure, HDU): returns a serialisable candidate record."""
-    import fitsio
-    import yaml
-
-    from weightmask.background import estimate_background
-    from weightmask.streaks import _detect_streaks_houghpeaks, detect_streaks
-
-    path, hdu, config_path, corridor_px, quiet, proposers, component_params = job
+    path, hdu, config_text, corridor_px, quiet, proposers, component_params = job
     (
         min_component_px,
         max_components,
@@ -459,7 +454,7 @@ def mine_hdu(job):
     ) = component_params
     sink = contextlib.redirect_stdout(io.StringIO()) if quiet else contextlib.nullcontext()
     with sink:
-        config = yaml.safe_load(open(config_path))
+        config = yaml.safe_load(config_text)
         streak_cfg = dict(config["streak_masking"])
         streak_cfg["enable"] = True
         with fitsio.FITS(path) as handle:
@@ -491,7 +486,7 @@ def mine_hdu(job):
 
         candidates = []
         if "houghpeaks" in proposers:
-            mask, accepted, _ = _detect_streaks_houghpeaks(data_sub, rms, existing, streak_cfg)
+            mask, accepted, _ = detect_streaks_houghpeaks(data_sub, rms, existing, streak_cfg)
             cx, cy = 0.5 * (science.shape[1] - 1), 0.5 * (science.shape[0] - 1)
             for candidate in accepted:
                 theta = math.radians(float(candidate["theta_deg"]))
@@ -587,7 +582,7 @@ def mine_hdu(job):
             mosaic = line_to_mosaic(candidate["point"], candidate["direction"], geom)
             if mosaic is not None:
                 mosaic["offset_px"] = mosaic["offset_deg"] / DEG_PER_MOSAIC_PX
-                clipped = _clip_line_to_shape(candidate["point"], candidate["direction"], science.shape)
+                clipped = clip_line_to_shape(candidate["point"], candidate["direction"], science.shape)
                 if clipped is not None:
                     normal = np.asarray(mosaic["normal"], dtype=np.float64)
                     along = np.array([normal[1], -normal[0]])
@@ -667,17 +662,6 @@ def _same_ccd(left, right):
     if left.get("ccdname") and right.get("ccdname"):
         return left["ccdname"] == right["ccdname"]
     return left.get("extver", -1) == right.get("extver", -1) and left.get("extver", -1) >= 0
-
-
-def persistent_axis_mask(frames, min_other=2, sigma=3.0):
-    """Columns and rows bright in at least ``min_other`` other frames of one CCD.
-
-    Thin wrapper so the curator and the pipeline share one rule. The frames
-    passed here are the other epochs, not the exposure being labelled.
-    """
-    from weightmask.streaks import persistent_axis_mask as _persistent_axis_mask
-
-    return _persistent_axis_mask(frames, min_other=min_other, sigma=sigma)
 
 
 def find_static_matches(candidate, others, tol_deg, tol_px, min_support_px):
@@ -855,8 +839,6 @@ def curate(grouped, args):
 # --------------------------------------------------------------------------- #
 def exposure_inventory(data_root, exposures):
     """Read every exposure's identity and HDU list without loading any pixels."""
-    import fitsio
-
     inventory = {}
     missing = []
     for name in exposures:
@@ -908,7 +890,7 @@ def main(argv=None):
     )
     parser.add_argument("--data-root", default=DEFAULT_DATA_ROOT, help="directory holding the exposure files")
     parser.add_argument("--exposures", help="comma-separated root names (default: every exposure under --data-root)")
-    parser.add_argument("--config", default=DEFAULT_CONFIG)
+    parser.add_argument("--config", help="config YAML; default: the packaged weightmask config")
     parser.add_argument("--out", default=DEFAULT_OUT)
     parser.add_argument("--review-sheet", default=DEFAULT_REVIEW_SHEET)
     parser.add_argument("--workers", type=int, default=4)
@@ -998,6 +980,12 @@ def main(argv=None):
     if not proposers:
         parser.error("--propose must name at least one proposer")
 
+    if args.config:
+        with open(args.config) as handle:
+            config_text = handle.read()
+    else:
+        config_text = default_config_text()
+
     inventory, missing = exposure_inventory(args.data_root, wanted)
     if missing:
         print(f"ERROR: no file found for exposures: {', '.join(missing)}", file=sys.stderr)
@@ -1021,7 +1009,7 @@ def main(argv=None):
         (
             inventory[name]["path"],
             hdu,
-            args.config,
+            config_text,
             args.corridor_px,
             args.quiet,
             proposers,
@@ -1201,11 +1189,15 @@ def main(argv=None):
     review_fixture = {**fixture, "entries": entries}
     if args.entries == "labelled":
         fixture["summary"] = {
-            **summary, "n_entries": len(committed),
+            **summary,
+            "n_entries": len(committed),
             "by_label": {**summary["by_label"], "uncertain": 0},
             "by_proposer": dict(Counter("+".join(entry["proposed_by"]) or "unknown" for entry in committed)),
-            "by_exposure": {name: {**counts, "uncertain": 0} for name, counts in summary["by_exposure"].items()
-                            if counts["trail"] + counts["artefact"]},
+            "by_exposure": {
+                name: {**counts, "uncertain": 0}
+                for name, counts in summary["by_exposure"].items()
+                if counts["trail"] + counts["artefact"]
+            },
         }
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

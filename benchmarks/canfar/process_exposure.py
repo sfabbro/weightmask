@@ -9,7 +9,7 @@ each artifact a human needs afterwards is written to the shared mount as the run
 proceeds, not at the end.
 
 Usage (in a pod, from the staged tree):
-    {py} benchmarks/canfar/process_exposure.py OBSID --out DIR [options]
+    {py} -m benchmarks.canfar.process_exposure OBSID --out DIR [options]
 
     --out DIR       fetchable destination (pod_run exports WM_RESULTS_ROOT)
     --work DIR      scratch directory for the exposure and the large products
@@ -40,34 +40,25 @@ import hashlib
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import fitsio
+import numpy as np
+import yaml
+
+from benchmarks.canfar import pod_run
+from weightmask import cli, mef
+from weightmask.cli import determine_output_paths
+from weightmask.config import default_config_text
 from weightmask.contract import QUALITY_BITS
-
-
-def _pod_run():
-    """The sibling runner owns the CADC base URL and the download retry policy.
-
-    Imported by name rather than by package path: in a pod this script runs as
-    `python benchmarks/canfar/process_exposure.py`, where its own directory (not
-    the tree root) is on sys.path, while the local test suite imports it as
-    `benchmarks.canfar.process_exposure`.
-    """
-    try:
-        from benchmarks.canfar import pod_run
-    except ImportError:  # pragma: no cover - the pod's layout
-        import pod_run  # type: ignore[no-redef]
-
-    return pod_run
 
 
 def candidate_urls(obsid: str) -> list[str]:
     """CADC addresses published CFHT files by name, with and without the 'p'."""
-    base = _pod_run().CADC_PUB
+    base = pod_run.CADC_PUB
     return [f"{base}/{obsid}p.fits.fz", f"{base}/{obsid}.fits.fz"]
 
 
@@ -118,9 +109,6 @@ def mask_bit_counts(mask_path: Path | str, quality_bits: dict[str, int] | None =
 
     Kept free of pod-specific state so a test can point it at a small FITS file.
     """
-    import fitsio
-    import numpy as np
-
     bits = quality_bits or QUALITY_BITS
     rows: list[dict] = []
     with fitsio.FITS(str(mask_path)) as handle:
@@ -196,16 +184,9 @@ def main(argv=None) -> int:
     parser.add_argument("--hdus", default="", help="comma-separated HDU indices to process")
     parser.add_argument("--url", default="", help="override the CADC URL")
     parser.add_argument("--flat", default="", help="flat frame, matched by HDU index")
-    parser.add_argument("--config", default="weightmask.yml")
+    parser.add_argument("--config", help="config YAML; default: the packaged weightmask config")
     parser.add_argument("--keep", action="store_true", help="keep the downloaded exposure")
     options = parser.parse_args(argv)
-
-    import fitsio
-    import yaml
-
-    fetch = _pod_run().fetch
-    from weightmask import cli, mef
-    from weightmask.cli import determine_output_paths
 
     work = Path(options.work) / options.obsid
     out = Path(options.out)
@@ -219,7 +200,7 @@ def main(argv=None) -> int:
         "hdu_limit": options.limit,
         "hdu_list": options.hdus,
         "workers": options.workers,
-        "config": options.config,
+        "config": options.config or "weightmask/weightmask.yml",
         "flat": options.flat,
         "work": str(work),
         "out": str(out),
@@ -256,7 +237,7 @@ def main(argv=None) -> int:
     if exposure.exists() and exposure.stat().st_size > 1024 * 1024:
         print(f"[process] already on scratch: {exposure} ({exposure.stat().st_size} B)", flush=True)
     else:
-        if not fetch(url, str(exposure)):
+        if not pod_run.fetch(url, str(exposure)):
             save_record(status="failed", error=f"download failed: {url}")
             return 3
     bytes_on_disk = exposure.stat().st_size
@@ -297,8 +278,11 @@ def main(argv=None) -> int:
         print(f"[process] {len(hdus)} science HDUs: {hdus}", flush=True)
 
         # --- 3. process, streaming every HDU's outputs to disk -----------------------
-        with open(options.config) as handle:
-            config = yaml.safe_load(handle)
+        if options.config:
+            with open(options.config) as handle:
+                config = yaml.safe_load(handle)
+        else:
+            config = yaml.safe_load(default_config_text())
         config = _deep_merge(config, {"output_params": {"compress": True}})
         config_digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
         record["config_sha256"] = config_digest

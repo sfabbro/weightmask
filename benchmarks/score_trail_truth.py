@@ -18,8 +18,8 @@ reported as skipped, never silently dropped.
 
 Usage
 -----
-    pixi run python benchmarks/score_trail_truth.py --detector streaks
-    pixi run python benchmarks/score_trail_truth.py --detector none --detector poloka
+    pixi run python -m benchmarks.score_trail_truth --detector streaks
+    pixi run python -m benchmarks.score_trail_truth --detector none --detector poloka
 """
 
 from __future__ import annotations
@@ -38,25 +38,26 @@ from concurrent.futures import ProcessPoolExecutor
 import fitsio
 import numpy as np
 import yaml
+from scipy import ndimage as ndi
 
-MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
-if MODULE_DIR not in sys.path:
-    sys.path.insert(0, MODULE_DIR)
-
-from production_inputs import capture_detector_inputs, streak_config  # noqa: E402
+from benchmarks._internals import detect_streaks_houghpeaks
+from benchmarks.curate_trail_truth import clip_line_to_shape
+from benchmarks.poloka_tracks import finite_robust_rms, poloka_satellite_mask
+from benchmarks.production_inputs import capture_detector_inputs, streak_config
+from weightmask.config import default_config_text
+from weightmask.streaks import detect_streaks, persistent_axis_mask
+from weightmask.utils import paths_alias
 
 DEFAULT_FIXTURE = os.path.join("benchmarks", "trail_truth", "megacam_real_labels.json")
-DEFAULT_REPORT = os.path.join("benchmarks", "trail_truth", "megacam_real_labels.score.json")
+DEFAULT_REPORT = os.path.join("test_outputs", "trail_truth", "megacam_real_labels.score.json")
 DETECTORS = ("streaks", "houghpeaks", "poloka", "none")
 
 
 def labelled_band(entry, shape, corridor_px):
     """Rasterise an entry's labelled line into the pixels it actually covers."""
-    from curate_trail_truth import _clip_line_to_shape
-
     point = entry["geometry"]["point"]
     direction = entry["geometry"]["direction"]
-    clipped = _clip_line_to_shape(point, direction, shape)
+    clipped = clip_line_to_shape(point, direction, shape)
     if clipped is None:
         return None
     (x0, y0), (x1, y1) = clipped
@@ -69,8 +70,6 @@ def labelled_band(entry, shape, corridor_px):
     band = np.zeros(shape, dtype=bool)
     band[ys, xs] = True
     try:
-        from scipy import ndimage as ndi
-
         band = ndi.binary_dilation(band, iterations=max(1, int(round(corridor_px))))
     except Exception:  # pragma: no cover - scipy is a hard dependency elsewhere
         pass
@@ -81,16 +80,12 @@ def run_detector(detector, science, data_sub, rms, existing, header, streak_cfg)
     """Return a boolean mask from the named detector."""
     if detector == "none":
         return np.zeros(science.shape, dtype=bool)
-    from weightmask.streaks import _detect_streaks_houghpeaks, detect_streaks
-
     if detector == "streaks":
         return detect_streaks(data_sub, rms, existing, streak_cfg)
     if detector == "houghpeaks":
-        mask, _, _ = _detect_streaks_houghpeaks(data_sub, rms, existing, streak_cfg)
+        mask, _, _ = detect_streaks_houghpeaks(data_sub, rms, existing, streak_cfg)
         return mask
     if detector == "poloka":
-        from poloka_tracks import finite_robust_rms, poloka_satellite_mask
-
         finite_science = science[np.isfinite(science)]
         if finite_science.size == 0:
             raise ValueError("no finite science values for Poloka comparison")
@@ -107,9 +102,7 @@ def run_detector(detector, science, data_sub, rms, existing, header, streak_cfg)
 
 def score_hdu(job):
     """Run every detector on one (exposure, HDU) and score the entries there."""
-    import fitsio
-
-    path, hdu, entries, config_path, detectors, corridor_px, quiet = job[:7]
+    path, hdu, entries, config_text, detectors, corridor_px, quiet = job[:7]
     apply_persistence = bool(job[7]) if len(job) > 7 else False
     out = {"exposure": entries[0]["exposure"], "hdu": int(hdu), "results": {}, "error": None}
     try:
@@ -117,7 +110,7 @@ def score_hdu(job):
             science = np.ascontiguousarray(handle[hdu].read().astype(np.float32))
             header = handle[hdu].read_header()
         with contextlib.redirect_stdout(io.StringIO()) if quiet else contextlib.nullcontext():
-            config = yaml.safe_load(open(config_path))
+            config = yaml.safe_load(config_text)
             streak_cfg = streak_config(config)
             prior = _persistence_prior(path, header, science.shape) if apply_persistence else None
             data_sub, rms, existing = capture_detector_inputs(science, header, config, detector_prior=prior)
@@ -175,9 +168,6 @@ def _calibration_frame(header):
 
 def _persistence_prior(path, header, shape):
     """Columns and rows bright on two distinct other science files of this CCD."""
-    from weightmask.streaks import persistent_axis_mask
-    from weightmask.utils import paths_alias
-
     name = _ccd_name(header)
     if not name:
         return None
@@ -272,7 +262,7 @@ def summarise(fixture, per_hdu, detectors, min_coverage, skip_px):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--fixture", default=DEFAULT_FIXTURE)
-    parser.add_argument("--config", default="weightmask.yml")
+    parser.add_argument("--config", help="config YAML; default: the packaged weightmask config")
     parser.add_argument("--detector", action="append", choices=list(DETECTORS), help="repeatable; default 'streaks'")
     parser.add_argument("--data-root", help="override the fixture's data_root")
     parser.add_argument("--corridor-px", type=float, default=2.0, help="half-width of the labelled band")
@@ -309,6 +299,11 @@ def main(argv=None):
         parser.error("--corridor-px and --skip-px must be positive")
 
     detectors = args.detector or ["streaks"]
+    if args.config:
+        with open(args.config) as handle:
+            config_source = handle.read()
+    else:
+        config_source = default_config_text()
     with open(args.fixture) as handle:
         fixture = json.load(handle)
     data_root = args.data_root or fixture["data_requirements"]["data_root"]
@@ -346,7 +341,7 @@ def main(argv=None):
             missing.add(exposure)
             continue
         plan.append(((exposure, hdu), entries))
-        job = (path, hdu, entries, args.config, detectors, args.corridor_px, args.quiet)
+        job = (path, hdu, entries, config_source, detectors, args.corridor_px, args.quiet)
         if args.apply_persistence:
             job = (*job, True)
         jobs.append(job)
@@ -377,9 +372,8 @@ def main(argv=None):
     # Record the config that produced these numbers. The 2026-09-18 score
     # artifact carried no config, so its timings could not be reconciled with a
     # direct measurement and the baseline was not reproducible.
-    config_source = open(args.config).read()
     config_record = {
-        "path": args.config,
+        "path": args.config or "weightmask/weightmask.yml",
         "sha256": hashlib.sha256(config_source.encode()).hexdigest(),
         "detector_inputs": "production (process_image streak stage)",
         "streak_masking": yaml.safe_load(config_source).get("streak_masking", {}),

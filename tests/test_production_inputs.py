@@ -9,29 +9,21 @@ were skipped. These tests pin the replacement to production rather than to a
 reimplementation of it.
 """
 
-import sys
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-if str(ROOT / "benchmarks") not in sys.path:
-    sys.path.insert(0, str(ROOT / "benchmarks"))
-
-from production_inputs import (  # noqa: E402
+from benchmarks.production_inputs import (
     capture_detector_calls,
     capture_detector_inputs,
     production_gain_read_noise,
     streak_config,
 )
-
-from weightmask import MASK_BITS  # noqa: E402
-from weightmask.process import _detection_background_views, process_image  # noqa: E402
+from weightmask import MASK_BITS
+from weightmask.config import default_config_text
+from weightmask.process import _detection_background_views, process_image
 
 SHAPE = (120, 120)
 
@@ -45,7 +37,7 @@ def _frame(seed=1):
 
 
 def _config(**streak_overrides):
-    cfg = yaml.safe_load(open(ROOT / "weightmask.yml"))
+    cfg = yaml.safe_load(default_config_text())
     cfg["sep_objects"]["extract_thresh"] = 2.0
     cfg["sep_objects"]["min_area"] = 5
     cfg["sep_objects"]["max_elongation"] = 2.0

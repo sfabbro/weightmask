@@ -32,7 +32,7 @@ them as bright lines.
 
 Usage
 -----
-    {py} benchmarks/streak_nonsidereal_acceptance.py [options]
+    {py} -m benchmarks.streak_nonsidereal_acceptance [options]
 
     --frame synthetic|real   synthetic non-sidereal frame (default), or a crop
                              of a real non-sidereal exposure
@@ -55,22 +55,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 
+import fitsio
 import numpy as np
+import yaml
+from astropy.io import fits
+from scipy import ndimage
+from scipy.ndimage import binary_dilation
 
-# The sibling harness is imported by name when this runs as a script from the
-# repository root (its own directory is what is on sys.path), and by package path
-# when a test imports it.
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-try:
-    from streak_inject import apply_overrides, trail_recall
-except ImportError:  # pragma: no cover - the package layout
-    from benchmarks.streak_inject import apply_overrides, trail_recall  # type: ignore[no-redef]
+from benchmarks.production_inputs import capture_detector_inputs, production_gain_read_noise
+from benchmarks.streak_inject import apply_overrides, trail_recall
+from weightmask.config import default_config_text
+from weightmask.streaks import detect_streaks
 
 POSITIVE_OFFSETS_QUICK = (30.0, 90.0)
 POSITIVE_OFFSETS_FULL = (10.0, 30.0, 60.0, 90.0)
@@ -293,8 +291,6 @@ def summarize_components(mask, *, top=6):
     detector band, a component that is long and diagonal is a fitted trail, and
     the difference decides whether the fix belongs in the mask or in the vetoes.
     """
-    from scipy import ndimage
-
     labels, count = ndimage.label(mask)
     if count == 0:
         return []
@@ -327,8 +323,6 @@ def attribute(mask, truth, *, dilation=2):
     from noise. Pixel attribution answers that: each class is grown by
     ``dilation`` so a line drawn a pixel off a trail still counts as being on it.
     """
-    from scipy.ndimage import binary_dilation
-
     total = int(np.count_nonzero(mask))
     grown = {}
     for name in ("star_trails", "columns", "rows"):
@@ -384,17 +378,6 @@ def main(argv=None):
     parser.add_argument("--out", default="")
     options = parser.parse_args(argv)
 
-    import fitsio
-
-    try:
-        from production_inputs import capture_detector_inputs, production_gain_read_noise
-    except ImportError:  # pragma: no cover - the package layout
-        from benchmarks.production_inputs import capture_detector_inputs, production_gain_read_noise  # type: ignore[no-redef]
-
-    import yaml
-
-    from weightmask.streaks import detect_streaks
-
     size = int(options.size)
     flat = None
     if options.frame == "real":
@@ -407,8 +390,6 @@ def main(argv=None):
         if options.flat:
             with fitsio.FITS(options.flat, "r") as handle:
                 flat = handle[options.hdu].read()[y0 : y0 + size, x0 : x0 + size].astype(np.float32)
-        rng_seed = options.seed
-        frame_rng = np.random.default_rng(rng_seed)
         truth = {}
     else:
         frame, truth = synthetic_frame(
@@ -420,14 +401,10 @@ def main(argv=None):
             rms=options.rms,
             seed=options.seed,
         )
-        from astropy.io import fits as _fits
-
-        header = _fits.Header({"NAXIS": 2, "SATURATE": 65535.0, "EXPTIME": 60.0, "GAIN": 1.6, "RDNOISE": 5.0})
+        header = fits.Header({"NAXIS": 2, "SATURATE": 65535.0, "EXPTIME": 60.0, "GAIN": 1.6, "RDNOISE": 5.0})
         flat = None
 
-    with open("weightmask.yml") as handle:
-        config = yaml.safe_load(handle)
-    config = apply_overrides(config, options.set)
+    config = apply_overrides(yaml.safe_load(default_config_text()), options.set)
     streak_cfg = dict(config["streak_masking"])
 
     gain, _read_noise = production_gain_read_noise(header, config)

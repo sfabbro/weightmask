@@ -69,7 +69,7 @@ exact log endpoint shape.
 
 Usage
 -----
-    python3 benchmarks/canfar/pod_ship.py SCRIPT.py [options]
+    python3 -m benchmarks.canfar.pod_ship SCRIPT.py [options]
 
     --name NAME        session name (default: wm-ship-<random>)
     --cpu N --ram N    resources (default 1 / 4)

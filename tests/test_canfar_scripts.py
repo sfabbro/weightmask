@@ -282,7 +282,7 @@ class TestCanfarScripts(unittest.TestCase):
         self.assertIn('--env "WM_TIMEOUT=$WM_TIMEOUT"', source)
         self.assertIn('--env "WM_COMMAND=$CMD"', source)
         self.assertIn(': "${WM_TIMEOUT:=', source)
-        self.assertIn("process_exposure.py", source)
+        self.assertIn("-m benchmarks.canfar.process_exposure", source)
         self.assertIn("run.attempt2.json", source)
         self.assertIn("wm-tmp-*", source)
 

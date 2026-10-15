@@ -12,7 +12,7 @@ The injection and scoring helpers are importable, which is what
 ``tests/test_streak_recall_floor.py`` uses to pin a recall floor in CI.
 
 Usage:
-    pixi run python benchmarks/streak_inject.py <exposure.fits.fz> [--hdu N]
+    pixi run python -m benchmarks.streak_inject <exposure.fits.fz> [--hdu N]
         [--seeds 3] [--out results.tsv]
         [--exposure-id NAME] [--mode auto_ground] [--set key=value ...]
         [--quick] [--no-cache]
@@ -31,7 +31,14 @@ import sys
 import time
 from pathlib import Path
 
+import fitsio
 import numpy as np
+import yaml
+from scipy.ndimage import binary_dilation, distance_transform_edt
+
+from benchmarks.production_inputs import capture_detector_inputs, production_gain_read_noise
+from weightmask.config import clean_config_dict, default_config_text
+from weightmask.streaks import detect_streaks
 
 SOURCE_DIR = Path(__file__).resolve().parents[1] / "weightmask"
 
@@ -298,8 +305,6 @@ def trail_recall(mask, body, dilation=5, line_half_width=2.0):
     of 0.96 px and an along-trail span of 121% of the truth -- i.e. found dead
     centre and slightly long, yet scored as two-thirds recovered.
     """
-    from scipy.ndimage import binary_dilation, distance_transform_edt
-
     n_px = int(np.count_nonzero(body))
     if n_px == 0 or not np.any(mask):
         return 0.0, 0.0, 0.0
@@ -313,8 +318,6 @@ def trail_recall(mask, body, dilation=5, line_half_width=2.0):
 
 def score_mask(mask, baseline, truth, dilation=5):
     """Novel-pixel false positives: exact, and outside a tolerance ring of truth."""
-    from scipy.ndimage import binary_dilation
-
     novel = mask & ~baseline
     near = binary_dilation(truth, iterations=dilation)
     return int(np.count_nonzero(novel & ~truth)), int(np.count_nonzero(novel & ~near)), int(np.count_nonzero(novel))
@@ -335,8 +338,6 @@ def apply_overrides(config, pairs):
     production config validator then rejected -- a confusing way to learn that an
     override silently did nothing.
     """
-    from weightmask.config import clean_config_dict
-
     for item in pairs or []:
         if "=" not in item:
             raise SystemExit(f"--set expects key=value, got {item!r}")
@@ -426,9 +427,7 @@ def summarise(rows):
 
 
 def load_config(args):
-    import yaml
-
-    base_cfg = yaml.safe_load(open("weightmask.yml"))
+    base_cfg = yaml.safe_load(default_config_text())
     streak_cfg = dict(base_cfg["streak_masking"])
     streak_cfg["enable"] = True
     if args.mode:
@@ -462,11 +461,6 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.seeds < 1:
         parser.error("--seeds must be positive")
-
-    import fitsio
-    from production_inputs import capture_detector_inputs, production_gain_read_noise
-
-    from weightmask.streaks import detect_streaks
 
     base_cfg, streak_cfg = load_config(args)
     exposure_id = args.exposure_id or os.path.basename(args.exposure).split(".")[0]

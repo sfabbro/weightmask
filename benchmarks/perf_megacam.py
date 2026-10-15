@@ -12,10 +12,10 @@ Dataset layout:
   test_outputs/perf/cprofile_hdu.txt              (single-HDU cProfile)
 
 Usage:
-  pixi run python benchmarks/perf_megacam.py --resolve-only
-  pixi run python benchmarks/perf_megacam.py --workers 1
-  pixi run python benchmarks/perf_megacam.py --exposure-file /path/to/science.fits.fz --hdu-limit 2 --no-cprofile
-  pixi run python benchmarks/perf_megacam.py --repeats 5 --seed 0 --no-cprofile
+  pixi run python -m benchmarks.perf_megacam --resolve-only
+  pixi run python -m benchmarks.perf_megacam --workers 1
+  pixi run python -m benchmarks.perf_megacam --exposure-file /path/to/science.fits.fz --hdu-limit 2 --no-cprofile
+  pixi run python -m benchmarks.perf_megacam --repeats 5 --seed 0 --no-cprofile
 """
 
 from __future__ import annotations
@@ -28,18 +28,16 @@ import os
 import platform
 import pstats
 import shutil
+import statistics
 import sys
 import threading
 import time
-import statistics
 from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 from benchmarks import perf_protocol
 from benchmarks.download_data import download_http, quarantine_invalid_file, validate_case_file
+
+ROOT = Path(__file__).resolve().parents[1]
 
 PERF_DATA_DIR = ROOT / "benchmark_data" / "megacam" / "perf"
 OUT_DIR = ROOT / "test_outputs" / "perf"
@@ -1077,21 +1075,25 @@ def _header_metadata(header):
 def _product_kind(path: Path, header) -> str:
     filename = path.name.lower()
     artifact = str(_header_value(header.get("WMART")) or "").lower()
-    if artifact == "quality_mask" or ".mask." in filename or any(
-        token in filename
-        for token in (
-            ".bad.",
-            ".sat.",
-            ".cr.",
-            ".obj.",
-            ".streak.",
-            ".nodata.",
-            "_bad_",
-            "_sat_",
-            "_cr_",
-            "_obj_",
-            "_streak_",
-            "_nodata_",
+    if (
+        artifact == "quality_mask"
+        or ".mask." in filename
+        or any(
+            token in filename
+            for token in (
+                ".bad.",
+                ".sat.",
+                ".cr.",
+                ".obj.",
+                ".streak.",
+                ".nodata.",
+                "_bad_",
+                "_sat_",
+                "_cr_",
+                "_obj_",
+                "_streak_",
+                "_nodata_",
+            )
         )
     ):
         return "mask"
@@ -1605,12 +1607,10 @@ def main(argv=None) -> int:
     report["timing_protocol"] = {
         "repeats": args.repeats,
         "seed": args.seed,
-        "correctness_equivalent": bool(protocol_reports) and all(
-            protocol["protocol"]["correctness_equivalent"] for protocol in protocol_reports.values()
-        ),
-        "distinct_arms": bool(protocol_reports) and any(
-            protocol["protocol"]["distinct_arms"] for protocol in protocol_reports.values()
-        ),
+        "correctness_equivalent": bool(protocol_reports)
+        and all(protocol["protocol"]["correctness_equivalent"] for protocol in protocol_reports.values()),
+        "distinct_arms": bool(protocol_reports)
+        and any(protocol["protocol"]["distinct_arms"] for protocol in protocol_reports.values()),
         "full_products": bool(args.all_products),
         "release_evidence_eligible": False,
         "reason": "at least five interleaved repetitions and product equivalence are required",

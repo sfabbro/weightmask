@@ -26,6 +26,7 @@ Usage:
     pixi run streak-recall-floor -- --disable contours  # what contours uniquely finds
     pixi run streak-recall-floor -- --disable ransac    # what RANSAC uniquely finds (dashed trails)
 """
+
 from __future__ import annotations
 
 import argparse
@@ -43,23 +44,16 @@ import fitsio
 import numpy as np
 import yaml
 
-MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
-if MODULE_DIR not in sys.path:
-    sys.path.insert(0, MODULE_DIR)
-REPO = os.path.dirname(MODULE_DIR)
-for path in (REPO, MODULE_DIR):
-    if path not in sys.path:
-        sys.path.insert(0, path)
-
-from production_inputs import (  # noqa: E402
+import weightmask.streaks as ST
+from benchmarks.production_inputs import (
     capture_detector_inputs,
     production_gain_read_noise,
     streak_config,
 )
-from streak_inject import inject_grid, inject_source_poisson, scoreable_truth, trail_recall  # noqa: E402
+from benchmarks.streak_inject import inject_grid, inject_source_poisson, scoreable_truth, trail_recall
+from weightmask.config import default_config_text
 
-import weightmask.streaks as ST  # noqa: E402
-
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LONG = os.path.join(REPO, "benchmark_data", "megacam", "long", "996195p.fits.fz")
 PERF = os.path.join(REPO, "benchmark_data", "megacam", "perf")
 FLAT = os.path.join(PERF, "flat_08Bm01_r.fits.fz")
@@ -178,7 +172,7 @@ def run_one(job):
             with fitsio.FITS(FLAT) as handle:
                 if hdu < len(handle) and handle[hdu].read().shape == science.shape:
                     flat = np.ascontiguousarray(handle[hdu].read().astype(np.float32))
-        cfg = yaml.safe_load(open(os.path.join(REPO, "weightmask.yml")))
+        cfg = yaml.safe_load(default_config_text())
         scfg = streak_config(cfg)
         # Marginal-value measurement: switch a named stage off and re-run the same
         # grid, so a stage's cost can be weighed against what it uniquely finds.
@@ -218,9 +212,7 @@ def run_one(job):
                             invalid_mask=~np.isfinite(science),
                         )
                         with contextlib.redirect_stdout(io.StringIO()):
-                            test, test_rms, test_existing = capture_detector_inputs(
-                                raw, header, cfg, flat=flat
-                            )
+                            test, test_rms, test_existing = capture_detector_inputs(raw, header, cfg, flat=flat)
                         started = time.perf_counter()
                         with contextlib.redirect_stdout(io.StringIO()):
                             mask = ST.detect_streaks(test, test_rms, test_existing, dict(scfg))
@@ -254,7 +246,7 @@ def run_one(job):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--out", default=os.path.join(MODULE_DIR, "streak_recall_floor.json"))
+    parser.add_argument("--out", default=os.path.join(REPO, "test_outputs", "perf", "recall_floor.json"))
     parser.add_argument(
         "--disable",
         action="append",

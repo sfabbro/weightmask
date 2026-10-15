@@ -22,7 +22,6 @@ vacuously.
 import contextlib
 import copy
 import io
-import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -30,9 +29,7 @@ from unittest.mock import patch
 import numpy as np
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from weightmask.streaks import _drop_bright_components, detect_streaks  # noqa: E402
+from weightmask.streaks import _drop_bright_components, detect_streaks
 
 REPO = Path(__file__).resolve().parents[1]
 MEGACAM = REPO / "benchmark_data" / "megacam"
