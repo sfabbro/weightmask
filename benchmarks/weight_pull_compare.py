@@ -167,18 +167,27 @@ def main(argv=None):
             flat_hdu = _matching_hdu(hf, science_header)
             res = process_hdu(science_hdu, flat_hdu, cfg, hdu, tile_size=1024)
         nmask, ninv, _nweight, _nconf, nsky, _ = res
-        print(f"{pid} hdu{hdu}: oldmask={float(((om & 55) > 0).mean()):.4f} "
-              f"newmask={float(((nmask & 55) > 0).mean()):.4f}", flush=True)
+        print(
+            f"{pid} hdu{hdu}: oldmask={float(((om & 55) > 0).mean()):.4f} "
+            f"newmask={float(((nmask & 55) > 0).mean()):.4f}",
+            flush=True,
+        )
         common = (om == 0) & (nmask == 0)
         for tag, pull in _pull_series(sci, common, ow, osky, ninv.astype(np.float64), nsky.astype(np.float64)):
             st = pull_stats(pull)
             agg[tag].append(pull)
-            print(f"  {tag}: n={st['n']} std={st['std']:.3f} rsig={st['rsig']:.3f} "
-                  f"f3={st['f3']:.4f} f4={st['f4']:.5f} f5={st['f5']:.5f} ks={st['ks']:.4f} q={st['q']}", flush=True)
+            print(
+                f"  {tag}: n={st['n']} std={st['std']:.3f} rsig={st['rsig']:.3f} "
+                f"f3={st['f3']:.4f} f4={st['f4']:.5f} f5={st['f5']:.5f} ks={st['ks']:.4f} q={st['q']}",
+                flush=True,
+            )
     for tag in ("old", "new"):
         st = pull_stats(np.concatenate(agg[tag]))
-        print(f"POOLED {tag}: n={st['n']} std={st['std']:.3f} rsig={st['rsig']:.3f} "
-              f"f3={st['f3']:.4f} f4={st['f4']:.5f} f5={st['f5']:.5f} ks={st['ks']:.4f} q={st['q']}", flush=True)
+        print(
+            f"POOLED {tag}: n={st['n']} std={st['std']:.3f} rsig={st['rsig']:.3f} "
+            f"f3={st['f3']:.4f} f4={st['f4']:.5f} f5={st['f5']:.5f} ks={st['ks']:.4f} q={st['q']}",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

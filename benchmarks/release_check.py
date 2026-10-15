@@ -27,7 +27,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -334,7 +333,9 @@ def main(argv=None):
                 if sdist:
                     with tarfile.open(sdist, "r:gz") as archive:
                         packaged_configs = [
-                            member for member in archive.getmembers() if member.name.endswith("/weightmask/weightmask.yml")
+                            member
+                            for member in archive.getmembers()
+                            if member.name.endswith("/weightmask/weightmask.yml")
                         ]
                         check(len(packaged_configs) == 1, "the sdist contains one canonical configuration resource")
                         if packaged_configs:
