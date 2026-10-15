@@ -1,20 +1,19 @@
-import argparse
 import hashlib
-import json
-from pathlib import Path
-from types import SimpleNamespace
 
+import fitsio
 import numpy as np
-import yaml
 
-try:
-    import fitsio
-except Exception:  # pragma: no cover
-    fitsio = None
-
-from tests.benchmarks.download_data import process_suite, validate_case_file
-from tests.simulate_and_test import GENERATOR_REVISION, METRIC_REVISION, _f1, run_masking_test
-from weightmask.bad import detect_bad_pixels, detect_dark_hot_pixels
+from benchmarks.download_data import validate_case_file
+from benchmarks.simulate import METRIC_REVISION
+from benchmarks.suite.scoring import (
+    OUTPUT_ROOT,
+    ROOT,
+    load_config,
+    mask_stats,
+    radon_baseline,
+    simple_hough_baseline,
+)
+from weightmask.bad import detect_dark_hot_pixels
 from weightmask.contract import (
     INVERSE_VARIANCE_SEMANTICS,
     MASK_POLARITY,
@@ -26,403 +25,8 @@ from weightmask.cosmics import detect_cosmic_rays
 from weightmask.streaks import detect_streaks
 from weightmask.variance import calculate_inverse_variance
 
-ROOT = Path(__file__).resolve().parents[2]
-MANIFEST_DIR = Path(__file__).resolve().parent / "manifests"
-OUTPUT_ROOT = ROOT / "test_outputs" / "benchmarks"
 
-_SYNTHETIC_CASE_GATES = {
-    "synthetic_sparse": {
-        "centerline_coverage_min": 0.35,
-        "along_trail_coverage_min": 0.35,
-        "false_positive_per_mpix_max": 1000.0,
-        "overmask_pixels_per_truth_max": 0.25,
-        "object_recall_min": 0.90,
-        "bad_pixel_f1_min": 0.50,
-    }
-}
-
-
-def _load_repo_config():
-    with open(ROOT / "weightmask.yml", "r") as handle:
-        return yaml.safe_load(handle)
-
-
-def load_manifest(suite_name):
-    manifest_path = MANIFEST_DIR / f"{suite_name}.json"
-    if not manifest_path.exists():
-        raise FileNotFoundError(f"Missing manifest for suite '{suite_name}'")
-    with open(manifest_path, "r") as handle:
-        return json.load(handle)
-
-
-def _mask_stats(pred_mask, gt_mask, eval_gt_mask=None):
-    """Compatibility precision/recall statistics for benchmark diagnostics."""
-    if eval_gt_mask is None:
-        eval_gt_mask = gt_mask
-    tp = int(np.sum(pred_mask & eval_gt_mask))
-    fp = int(np.sum(pred_mask & (~eval_gt_mask)))
-    fn = int(np.sum((~pred_mask) & gt_mask))
-    precision = tp / (tp + fp + 1e-9)
-    core_hits = int(np.sum(pred_mask & gt_mask))
-    recall = core_hits / (core_hits + fn + 1e-9)
-    return {
-        "precision": float(precision),
-        "recall": float(recall),
-        "f1": float(_f1(precision, recall)),
-        "pred_area": int(np.sum(pred_mask)),
-        "gt_area": int(np.sum(gt_mask)),
-        "overmask_fraction": float(fp / (np.sum(pred_mask) + 1e-9)) if np.sum(pred_mask) > 0 else 0.0,
-        "false_positive_pixels": fp,
-        "false_positive_per_mpix": float(fp / pred_mask.size * 1e6),
-        "overmask_pixels_per_truth": float(fp / (np.sum(gt_mask) + 1e-9)),
-        "width_ratio": float(np.sum(pred_mask) / (np.sum(gt_mask) + 1e-9)) if np.sum(gt_mask) > 0 else 0.0,
-    }
-
-
-def _streak_geometry_stats(pred_mask, components, centerlines):
-    from scipy.ndimage import binary_dilation
-
-    components = np.asarray(components)
-    centerlines = np.asarray(centerlines)
-    tolerant = binary_dilation(pred_mask, iterations=2)
-    centerline_coverages = []
-    along_coverages = []
-    for label in np.unique(components):
-        if label <= 0:
-            continue
-        coords = np.argwhere(centerlines == label)
-        if coords.size == 0:
-            continue
-        centerline = centerlines == label
-        centerline_coverages.append(float(np.mean(pred_mask[centerline])))
-        if len(coords) < 2:
-            along_coverages.append(float(np.any(tolerant[centerline])))
-            continue
-        centered = coords - np.mean(coords, axis=0)
-        _, _, vectors = np.linalg.svd(centered, full_matrices=False)
-        positions = centered @ vectors[0]
-        hits = tolerant[coords[:, 0], coords[:, 1]]
-        if not np.any(hits):
-            along_coverages.append(0.0)
-        else:
-            span = float(np.max(positions) - np.min(positions))
-            along_coverages.append(float((np.max(positions[hits]) - np.min(positions[hits])) / max(span, 1.0)))
-    return {
-        "centerline_coverage": float(np.mean(centerline_coverages)) if centerline_coverages else 0.0,
-        "along_trail_coverage": float(np.mean(along_coverages)) if along_coverages else 0.0,
-    }
-
-
-def _synthetic_case_gate_failures(case_name, result):
-    gates = _SYNTHETIC_CASE_GATES.get(case_name)
-    if gates is None:
-        return []
-    failures = []
-    streak = result.get("streak_stats", {})
-    object_metrics = result.get("weightmask", {}).get("Objects", (np.nan, np.nan))
-    bad_pixels = result.get("bad_pixel_stats", {})
-    values = {
-        "centerline coverage": streak.get("centerline_coverage"),
-        "along-trail coverage": streak.get("along_trail_coverage"),
-        "false positives per Mpix": streak.get("false_positive_per_mpix"),
-        "overmask pixels per truth": streak.get("overmask_pixels_per_truth"),
-        "object recall": object_metrics[1] if len(object_metrics) > 1 else np.nan,
-        "bad-pixel F1": bad_pixels.get("f1"),
-    }
-    def finite(value):
-        try:
-            return bool(np.isfinite(float(value)))
-        except (TypeError, ValueError):
-            return False
-
-    failures.extend(f"{case_name}: {name} is nonfinite" for name, value in values.items() if not finite(value))
-    limits = (
-        ("centerline coverage", "centerline_coverage_min", lambda value, limit: value < limit, "<"),
-        ("along-trail coverage", "along_trail_coverage_min", lambda value, limit: value < limit, "<"),
-        ("false positives per Mpix", "false_positive_per_mpix_max", lambda value, limit: value > limit, ">"),
-        ("overmask pixels per truth", "overmask_pixels_per_truth_max", lambda value, limit: value > limit, ">"),
-        ("object recall", "object_recall_min", lambda value, limit: value < limit, "<"),
-        ("bad-pixel F1", "bad_pixel_f1_min", lambda value, limit: value < limit, "<"),
-    )
-    for name, gate_name, failed, relation in limits:
-        if gate_name not in gates:
-            failures.append(f"{case_name}: missing gate {gate_name}")
-            continue
-        value = values[name]
-        limit = gates[gate_name]
-        if finite(value) and failed(float(value), limit):
-            failures.append(f"{case_name}: {name} {float(value):.3f} {relation} {limit:.3f}")
-    return failures
-
-
-def _simple_hough_baseline(data_sub, bkg_rms, thresh_sig=5.0, half_width=3):
-    """A plain Hough-transform streak detector, independent of weightmask.
-
-    A comparator is only worth its name if it is a *different* algorithm reached
-    through no weightmask code. The two that used to sit here both violated that
-    and neither ran: ``_simple_hough_baseline`` imported the deleted
-    ``_detect_streaks_satdet`` and crashed, and ``_rubin_compatible_kht`` called
-    ``detect_streaks`` itself, so a "comparator" was scored against the thing it
-    was meant to be compared to. Both are gone.
-
-    What remains is the honest minimal version of the name: threshold, Hough
-    transform, keep up to four strongest lines, paint their corridors. No candidate scoring,
-    no strip refinement, no vetoes -- the point is to be simple.
-    """
-    from skimage.transform import hough_line, hough_line_peaks
-
-    binary = np.isfinite(data_sub) & (data_sub > thresh_sig * bkg_rms)
-    if not binary.any():
-        return np.zeros_like(data_sub, dtype=bool)
-    accumulator, angles, distances = hough_line(binary)
-    # hough_line_peaks returns three parallel arrays, not a list of tuples.
-    vote, theta, rho = hough_line_peaks(accumulator, angles, distances, min_distance=4, min_angle=4, threshold=40)
-    mask = np.zeros_like(data_sub, dtype=bool)
-    yy, xx = np.mgrid[0 : data_sub.shape[0], 0 : data_sub.shape[1]]
-    for angle, offset in zip(theta[:4], rho[:4]):
-        normal = (np.cos(angle), np.sin(angle))
-        distance = np.abs(xx * normal[0] + yy * normal[1] - offset)
-        mask |= distance <= half_width
-    return mask
-
-
-def _radon_baseline(data_sub, bkg_rms, thresh_sig=4.0, theta_step_deg=2.0, min_length=60.0):
-    """A standalone Radon line search, independent of weightmask.
-
-    Replaces the ``simple_radon`` comparator the MegaCam manifest asked for and
-    the code never provided -- the name sat in ``comparators`` with no
-    implementation behind it, so requesting it silently produced no baseline at
-    all. This is the matched-filter idea the deleted production rescue used
-    (Nir, Zackay & Ofek 2018: a PSF-broadened line template scored along rotated
-    axes), written out longhand so the comparison does not route through
-    weightmask code.
-
-    For each trial angle the image is projected onto the perpendicular axis. Two
-    sinograms are accumulated: the matched-filter sum, and a count of pixels above
-    ``thresh_sig``. A line is accepted where the count reaches ``min_length`` and
-    the sum peaks along that row. The count is the gate that does the work -- a
-    single hot pixel has count 1 and is rejected no matter how bright, which is
-    the failure a sum-threshold alone gets wrong.
-    """
-    finite = np.isfinite(data_sub)
-    normalized = np.where(finite, data_sub / np.maximum(bkg_rms, 1e-6), 0.0)
-    bright = np.where(finite & (data_sub > thresh_sig * bkg_rms), 1.0, 0.0).astype(np.float32)
-    height, width = data_sub.shape
-    diagonal = int(np.ceil(np.hypot(height, width))) + 2
-    padded_sum = np.zeros((diagonal, diagonal), dtype=np.float32)
-    padded_bright = np.zeros((diagonal, diagonal), dtype=np.float32)
-    offset_y, offset_x = (diagonal - height) // 2, (diagonal - width) // 2
-    padded_sum[offset_y : offset_y + height, offset_x : offset_x + width] = normalized
-    padded_bright[offset_y : offset_y + height, offset_x : offset_x + width] = bright
-    grid_y, grid_x = np.mgrid[0:diagonal, 0:diagonal]
-
-    mask = np.zeros_like(data_sub, dtype=bool)
-    # The image occupies padded rows/cols [offset_y:, offset_x:]. The corridor is
-    # measured against those same padded coordinates -- an earlier version used
-    # the top-left of the padded grid as if it were the image origin, which shifted
-    # every corridor by the pad offset and so found the line at 0/260.
-    window_y = grid_y[offset_y : offset_y + height, offset_x : offset_x + width]
-    window_x = grid_x[offset_y : offset_y + height, offset_x : offset_x + width]
-    for theta_deg in np.arange(0.0, 180.0, theta_step_deg):
-        theta = np.deg2rad(theta_deg)
-        normal_x, normal_y = np.cos(theta), np.sin(theta)
-        # rho is measured on the padded grid, whose x*nx + y*ny range depends on
-        # the angle and can go negative. Shift into non-negative bins and keep the
-        # offset, so bin i is the geometric offset (i + rho_offset).
-        raw = grid_x * normal_x + grid_y * normal_y
-        rho_offset = int(np.floor(raw.min())) - 1
-        rho = (np.floor(raw) - rho_offset).astype(np.int32)
-        n_bins = diagonal * 2 + 4
-        projection_sum = np.bincount(rho.ravel(), weights=padded_sum.ravel(), minlength=n_bins)
-        support = np.bincount(rho.ravel(), weights=padded_bright.ravel(), minlength=n_bins)
-
-        long_enough = support >= min_length
-        if not long_enough.any():
-            continue
-        candidates = np.flatnonzero(long_enough)
-        for index in candidates:
-            # Local maximum along rho within its own connected run, so a star
-            # cluster at one rho cannot borrow a neighbouring angle's peak.
-            if projection_sum[index] < projection_sum[index - 1] or projection_sum[index] < projection_sum[
-                index + 1
-            ]:
-                continue
-            # Bin i is the geometric offset (i + rho_offset); the corridor is
-            # drawn around that, in the same padded-grid units the window uses.
-            distance = np.abs(window_x * normal_x + window_y * normal_y - (index + rho_offset))
-            mask |= distance <= 1.5
-    return mask
-
-
-def _benchmark_synthetic_bad_pixels(seed, size):
-    rng = np.random.default_rng(seed)
-    flat = np.ones((size, size), dtype=np.float32)
-    truth = np.zeros((size, size), dtype=bool)
-    hot_coords = rng.integers(8, size - 8, size=(20, 2))
-    for y, x in hot_coords:
-        flat[y, x] = 4.0
-        truth[y, x] = True
-    dead_coords = rng.integers(8, size - 8, size=(15, 2))
-    for y, x in dead_coords:
-        flat[y, x] = 0.1
-        truth[y, x] = True
-    bad_col = int(rng.integers(12, size - 12))
-    flat[:, bad_col] = 0.05
-    truth[:, bad_col] = True
-
-    pred = detect_bad_pixels(
-        flat,
-        {
-            "local_filter_size": 9,
-            "local_low_thresh": 0.5,
-            "local_high_thresh": 1.8,
-            "col_enable": True,
-            "col_deriv_sigma": 5.0,
-            "col_dead_thresh": 0.1,
-        },
-        using_unit_flat=False,
-    )
-    return _mask_stats(pred, truth)
-
-
-def _synthetic_v2_cases():
-    return [
-        {
-            "name": "synthetic_sparse",
-            "size": 384,
-            "noise": 5.0,
-            "stars": 20,
-            "streak": 50.0,
-            "mask_pct": 0.0,
-            "regime_type": "normal",
-            "seed": 11,
-        },
-        {
-            "name": "synthetic_complex",
-            "size": 384,
-            "noise": 12.0,
-            "stars": 80,
-            "streak": 40.0,
-            "mask_pct": 0.0,
-            "regime_type": "complex",
-            "seed": 21,
-        },
-        {
-            "name": "synthetic_gradient_step",
-            "size": 384,
-            "noise": 12.0,
-            "stars": 80,
-            "streak": 35.0,
-            "mask_pct": 0.0,
-            "regime_type": "amplifier_step",
-            "seed": 31,
-        },
-        {
-            "name": "synthetic_variable_width",
-            "size": 384,
-            "noise": 10.0,
-            "stars": 60,
-            "streak": 45.0,
-            "mask_pct": 0.0,
-            "regime_type": "variable_width_streak",
-            "seed": 41,
-        },
-        {
-            "name": "synthetic_elongated_sources",
-            "size": 384,
-            "noise": 10.0,
-            "stars": 60,
-            "streak": 35.0,
-            "mask_pct": 0.0,
-            "regime_type": "elongated_galaxies",
-            "seed": 51,
-        },
-    ]
-
-
-def _evaluate_synthetic_case(case, with_baselines=False):
-    args = SimpleNamespace(**case)
-    metrics, products = run_masking_test(str(ROOT / "weightmask.yml"), args, save_fits=False, return_products=True)
-    case_result = {"weightmask": metrics}
-    from scipy.ndimage import binary_dilation
-
-    dilated_streak_gt = binary_dilation(products["ground_truth"]["streak"], iterations=2)
-    streak_stats = _mask_stats(
-        products["masks"]["streaks"], products["ground_truth"]["streak"], eval_gt_mask=dilated_streak_gt
-    )
-    streak_stats.update(
-        _streak_geometry_stats(
-            products["masks"]["streaks"],
-            products["ground_truth"].get("streak_components", np.zeros_like(products["ground_truth"]["streak"])),
-            products["ground_truth"].get("streak_centerlines", np.zeros_like(products["ground_truth"]["streak"])),
-        )
-    )
-    case_result["streak_stats"] = streak_stats
-    case_result["bad_pixel_stats"] = _benchmark_synthetic_bad_pixels(case["seed"], case["size"])
-    if with_baselines:
-        data_sub = products["science"] - np.nanmedian(products["science"])
-        case_result["baselines"] = {
-            "simple_hough": _mask_stats(
-                _simple_hough_baseline(data_sub, products["bkg_rms"]),
-                products["ground_truth"]["streak"],
-                eval_gt_mask=dilated_streak_gt,
-            ),
-            "radon": _mask_stats(
-                _radon_baseline(data_sub, products["bkg_rms"]),
-                products["ground_truth"]["streak"],
-                eval_gt_mask=dilated_streak_gt,
-            ),
-        }
-    return case_result, products
-
-
-def run_synthetic_v2(with_baselines=False, selected_cases=None):
-    out_dir = OUTPUT_ROOT / "synthetic_v2"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    results = {}
-    for case in _synthetic_v2_cases():
-        if selected_cases and case["name"] not in selected_cases:
-            continue
-        case_result, products = _evaluate_synthetic_case(case, with_baselines=with_baselines)
-        results[case["name"]] = case_result
-        np.savez_compressed(
-            out_dir / f"{case['name']}.npz",
-            science=products["science"],
-            bkg_rms=products["bkg_rms"],
-            streak_pred=products["masks"]["streaks"].astype(np.uint8),
-            streak_truth=products["ground_truth"]["streak"].astype(np.uint8),
-            streak_components=products["ground_truth"].get("streak_components", np.zeros_like(products["ground_truth"]["streak"], dtype=np.int16)),
-            streak_centerlines=products["ground_truth"].get("streak_centerlines", np.zeros_like(products["ground_truth"]["streak"], dtype=np.int16)),
-        )
-    failures = [] if results else ["No benchmark cases were evaluated"]
-    for name, result in results.items():
-        failures.extend(_synthetic_case_gate_failures(name, result))
-        scores = {
-            "streak F1": result["streak_stats"]["f1"],
-            "object recall": result["weightmask"]["Objects"][1],
-            "bad-pixel F1": result["bad_pixel_stats"]["f1"],
-        }
-        failures.extend(f"{name}: {metric} is nonfinite" for metric, value in scores.items() if not np.isfinite(value))
-    if not selected_cases and results:
-        streak_f1 = [result["streak_stats"]["f1"] for result in results.values()]
-        object_recall = [result["weightmask"]["Objects"][1] for result in results.values()]
-        bad_pixel_f1 = [result["bad_pixel_stats"]["f1"] for result in results.values()]
-        if float(np.mean(streak_f1)) < 0.20:
-            failures.append(f"Synthetic-v2 average streak F1 {float(np.mean(streak_f1)):.3f} < 0.200")
-        if float(np.mean(object_recall)) < 0.90:
-            failures.append(f"Synthetic-v2 average object recall {float(np.mean(object_recall)):.3f} < 0.900")
-        if float(np.mean(bad_pixel_f1)) < 0.50:
-            failures.append(f"Synthetic-v2 average bad-pixel F1 {float(np.mean(bad_pixel_f1)):.3f} < 0.500")
-    return {
-        "suite": "synthetic_v2",
-        "generator_revision": GENERATOR_REVISION,
-        "metric_revision": METRIC_REVISION,
-        "results": results,
-        "gate_failures": failures,
-    }
-
-
-def _run_manifest_suite(manifest, with_baselines=False, selected_cases=None):
+def run_manifest_suite(manifest, with_baselines=False, selected_cases=None):
     suite_results = {}
     failures = []
     for case in manifest["cases"]:
@@ -436,7 +40,7 @@ def _run_manifest_suite(manifest, with_baselines=False, selected_cases=None):
             "status": "missing_data",
             "download_url": case.get("download_url"),
         }
-        if not case_path.exists() or fitsio is None:
+        if not case_path.exists():
             failures.append(f"{case['case_id']}: required science data is unavailable at {case['local_path']}")
             suite_results[case["case_id"]] = result
             continue
@@ -523,7 +127,12 @@ def _run_manifest_suite(manifest, with_baselines=False, selected_cases=None):
         suite_results[case["case_id"]] = result
     if not suite_results:
         failures.append("No benchmark cases were evaluated")
-    return {"suite": manifest["suite"], "metric_revision": METRIC_REVISION, "results": suite_results, "gate_failures": failures}
+    return {
+        "suite": manifest["suite"],
+        "metric_revision": METRIC_REVISION,
+        "results": suite_results,
+        "gate_failures": failures,
+    }
 
 
 def _load_case_image(case_path):
@@ -788,7 +397,7 @@ def _image_inverse_variance(data, source_mask, header):
     sky_map = np.full(data.shape, max(sky_level, 0.0), dtype=np.float32)
     flat_map = np.ones(data.shape, dtype=np.float32)
     bkg_rms = np.full(data.shape, max(noise, 1e-6), dtype=np.float32)
-    variance_cfg = dict(_load_repo_config().get("variance", {}))
+    variance_cfg = dict(load_config().get("variance", {}))
     variance_cfg["gain"] = float(header.get("GAIN", variance_cfg.get("default_gain", 1.5)))
     variance_cfg["read_noise"] = float(header.get("RDNOISE", variance_cfg.get("default_rdnoise", 5.0)))
     return calculate_inverse_variance(
@@ -909,7 +518,7 @@ def _match_dark_to_science(dark, science_shape, seed):
 
 
 def _evaluate_blank_control(data, bkg_rms, with_baselines):
-    streak_cfg = _load_repo_config()["streak_masking"]
+    streak_cfg = load_config()["streak_masking"]
     streak_mask = detect_streaks(
         data - np.nanmedian(data),
         bkg_rms,
@@ -925,11 +534,9 @@ def _evaluate_blank_control(data, bkg_rms, with_baselines):
     baselines = {}
     if with_baselines:
         baselines["simple_hough"] = {
-            "streak_pixels": int(np.sum(_simple_hough_baseline(data - np.nanmedian(data), bkg_rms)))
+            "streak_pixels": int(np.sum(simple_hough_baseline(data - np.nanmedian(data), bkg_rms)))
         }
-        baselines["radon"] = {
-            "streak_pixels": int(np.sum(_radon_baseline(data - np.nanmedian(data), bkg_rms)))
-        }
+        baselines["radon"] = {"streak_pixels": int(np.sum(radon_baseline(data - np.nanmedian(data), bkg_rms)))}
     return metrics, streak_mask, baselines
 
 
@@ -967,7 +574,7 @@ def _evaluate_dark_injection(case, data, hdr, with_baselines):
     else:
         truth = dark > np.percentile(finite_dark, 99.5)
 
-    pred_bad = detect_dark_hot_pixels(dark, _load_repo_config().get("dark_masking", {}))
+    pred_bad = detect_dark_hot_pixels(dark, load_config().get("dark_masking", {}))
     existing = np.zeros_like(injected, dtype=bool)
     pred_cr = detect_cosmic_rays(
         injected,
@@ -980,8 +587,8 @@ def _evaluate_dark_injection(case, data, hdr, with_baselines):
     )
     metrics = {
         "weightmask": {
-            "bad_pixels": _mask_stats(pred_bad, truth),
-            "cosmics": _mask_stats(pred_cr, truth),
+            "bad_pixels": mask_stats(pred_bad, truth),
+            "cosmics": mask_stats(pred_cr, truth),
         }
     }
     baselines = {}
@@ -1001,7 +608,7 @@ def _evaluate_streak_case(
 ):
     bkg_rms = np.full_like(data, np.nanstd(data - np.nanmedian(data)) + 1e-3)
     data_sub = data - np.nanmedian(data)
-    streak_cfg = _load_repo_config()["streak_masking"]
+    streak_cfg = load_config()["streak_masking"]
     weightmask_mask = detect_streaks(
         data_sub,
         bkg_rms,
@@ -1036,13 +643,13 @@ def _evaluate_streak_case(
     baselines = {}
     if with_baselines:
         if "simple_hough" in case.get("comparators", []):
-            hough_mask = _simple_hough_baseline(data_sub, bkg_rms)
+            hough_mask = simple_hough_baseline(data_sub, bkg_rms)
             baselines["simple_hough"] = {
                 "streak_pixels": int(np.sum(hough_mask)),
                 "overlap_with_weightmask": int(np.sum(hough_mask & weightmask_mask)),
             }
         if "radon" in case.get("comparators", []):
-            radon_mask = _radon_baseline(data_sub, bkg_rms)
+            radon_mask = radon_baseline(data_sub, bkg_rms)
             baselines["radon"] = {
                 "streak_pixels": int(np.sum(radon_mask)),
                 "overlap_with_weightmask": int(np.sum(radon_mask & weightmask_mask)),
@@ -1106,84 +713,3 @@ def _evaluate_real_case(
     )
     metrics["baselines"] = baselines
     return metrics
-
-
-def _write_suite_outputs(summary):
-    out_dir = OUTPUT_ROOT / summary["suite"]
-    out_dir.mkdir(parents=True, exist_ok=True)
-    json_path = out_dir / "metrics.json"
-    md_path = out_dir / "summary.md"
-    with open(json_path, "w") as handle:
-        json.dump(summary, handle, indent=2)
-
-    lines = [f"# Benchmark Summary: {summary['suite']}", ""]
-    if summary.get("gate_failures"):
-        lines.extend(["## Gate Failures", ""])
-        lines.extend([f"- {item}" for item in summary["gate_failures"]])
-        lines.append("")
-    lines.extend(["## Results", ""])
-    for name, result in summary["results"].items():
-        status = result.get("status", "ok")
-        lines.append(f"- `{name}`: {status}")
-    with open(md_path, "w") as handle:
-        handle.write("\n".join(lines) + "\n")
-    return json_path, md_path
-
-
-def run_suite(suite, with_baselines=False, selected_cases=None, download=False):
-    if selected_cases:
-        suites = ("synthetic_v2", "megacam_real", "acs_compare") if suite == "all" else (suite,)
-        known = {
-            name: {case["name"] for case in _synthetic_v2_cases()}
-            if name == "synthetic_v2"
-            else {case["case_id"] for case in load_manifest(name)["cases"]}
-            for name in suites
-        }
-        unknown = selected_cases - set().union(*known.values())
-        if unknown:
-            return {"suite": suite, "results": {}, "gate_failures": [f"Unknown benchmark case(s): {', '.join(sorted(unknown))}"]}
-    if suite == "synthetic_v2":
-        return run_synthetic_v2(with_baselines=with_baselines, selected_cases=selected_cases)
-    if suite in {"megacam_real", "acs_compare"}:
-        if download:
-            process_suite(suite)
-        manifest = load_manifest(suite)
-        return _run_manifest_suite(manifest, with_baselines=with_baselines, selected_cases=selected_cases)
-    if suite == "all":
-        combined = {}
-        failures = []
-        for item in ("synthetic_v2", "megacam_real", "acs_compare"):
-            if selected_cases and not selected_cases.intersection(known[item]):
-                continue
-            summary = run_suite(item, with_baselines=with_baselines, selected_cases=selected_cases, download=download)
-            combined[item] = summary["results"]
-            failures.extend(summary.get("gate_failures", []))
-            _write_suite_outputs(summary)
-        return {"suite": "all", "results": combined, "gate_failures": failures}
-    raise ValueError(f"Unknown suite '{suite}'")
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="Run WeightMask benchmark suites.")
-    parser.add_argument("--suite", required=True, choices=["synthetic_v2", "megacam_real", "acs_compare", "all"])
-    parser.add_argument("--with-baselines", action="store_true")
-    parser.add_argument("--download", action="store_true", help="Attempt to download missing real data")
-    parser.add_argument("--case", action="append", default=[])
-    args = parser.parse_args(argv)
-
-    summary = run_suite(
-        args.suite, with_baselines=args.with_baselines, selected_cases=set(args.case) or None, download=args.download
-    )
-    json_path, md_path = _write_suite_outputs(summary)
-    print(f"Wrote benchmark metrics to {json_path}")
-    print(f"Wrote benchmark summary to {md_path}")
-    if summary.get("gate_failures"):
-        print("Benchmark gate failures:")
-        for item in summary["gate_failures"]:
-            print(f"  - {item}")
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

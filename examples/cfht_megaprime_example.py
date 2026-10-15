@@ -14,6 +14,8 @@ from pathlib import Path
 
 from astropy.io import fits
 
+from weightmask.config import default_config_path
+
 
 def download_cfht_image():
     """Download CFHT MegaPrime image 2079618p from CADC"""
@@ -57,37 +59,32 @@ def run_weightmask(input_file):
         print(f"ERROR: Input file {input_file} not found")
         return False
 
-    # Find weightmask config
-    config_path = Path(__file__).parent.parent / "weightmask.yml"
-
-    # Run weightmask command
-    cmd = [
-        sys.executable,
-        "-m",
-        "weightmask.cli",
-        input_file,
-        "--config",
-        str(config_path),
-        "--output_mask",
-        f"{input_file.replace('.fits.fz', '.mask.fits')}",
-        "--output_invvar",
-        f"{input_file.replace('.fits.fz', '.ivar.fits')}",
-        "--output_sky",
-        f"{input_file.replace('.fits.fz', '.sky.fits')}",
-    ]
-
-    print(f"Running: {' '.join(cmd)}")
-
-    try:
-        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
-        print("WeightMask processing completed successfully!")
-        print(result.stdout)
-        return True
-    except subprocess.CalledProcessError as e:
-        print(f"ERROR: WeightMask processing failed: {e}")
-        print(f"STDOUT: {e.stdout}")
-        print(f"STDERR: {e.stderr}")
-        return False
+    with default_config_path() as config_path:
+        cmd = [
+            sys.executable,
+            "-m",
+            "weightmask.cli",
+            input_file,
+            "--config",
+            str(config_path),
+            "--output_mask",
+            f"{input_file.replace('.fits.fz', '.mask.fits')}",
+            "--output_invvar",
+            f"{input_file.replace('.fits.fz', '.ivar.fits')}",
+            "--output_sky",
+            f"{input_file.replace('.fits.fz', '.sky.fits')}",
+        ]
+        print(f"Running: {' '.join(cmd)}")
+        try:
+            result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as e:
+            print(f"ERROR: WeightMask processing failed: {e}")
+            print(f"STDOUT: {e.stdout}")
+            print(f"STDERR: {e.stderr}")
+            return False
+    print("WeightMask processing completed successfully!")
+    print(result.stdout)
+    return True
 
 
 def main():

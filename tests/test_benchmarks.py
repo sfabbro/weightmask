@@ -7,19 +7,19 @@ from unittest.mock import patch
 import numpy as np
 from astropy.io import fits
 
-from tests.benchmarks.download_data import validate_case_file
-from tests.benchmarks.run import (
-    _SYNTHETIC_CASE_GATES,
-    _evaluate_synthetic_case,
+from benchmarks.download_data import load_manifest, validate_case_file
+from benchmarks.suite.real import (
     _load_case_label,
     _load_quality_reference,
     _quality_gate_failures,
     _quality_validation_metrics,
+)
+from benchmarks.suite.run import main, run_suite
+from benchmarks.suite.synthetic import (
+    _SYNTHETIC_CASE_GATES,
+    _evaluate_synthetic_case,
     _synthetic_case_gate_failures,
-    _synthetic_v2_cases,
-    load_manifest,
-    main,
-    run_suite,
+    synthetic_v2_cases,
 )
 from weightmask.contract import INVERSE_VARIANCE_SEMANTICS, MASK_POLARITY
 
@@ -119,7 +119,7 @@ class TestBenchmarks(unittest.TestCase):
             self.assertTrue(any(gate_name in failure for failure in failures), gate_name)
 
     def test_ci_sized_synthetic_floors_hold_across_fixed_seeds(self):
-        case = next(case for case in _synthetic_v2_cases() if case["name"] == "synthetic_sparse")
+        case = next(case for case in synthetic_v2_cases() if case["name"] == "synthetic_sparse")
         observed = []
         for seed in (11, 12, 13):
             seeded = {**case, "seed": seed}
@@ -170,8 +170,8 @@ class TestBenchmarks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             with (
-                patch("tests.benchmarks.run.ROOT", root),
-                patch("tests.benchmarks.run.OUTPUT_ROOT", root / "outputs"),
+                patch("benchmarks.suite.real.ROOT", root),
+                patch("benchmarks.suite.run.OUTPUT_ROOT", root / "outputs"),
             ):
                 summary = run_suite("acs_compare", with_baselines=False)
                 self.assertEqual(len(summary["gate_failures"]), 2)
@@ -218,7 +218,7 @@ class TestBenchmarks(unittest.TestCase):
                 }
             }
             crop = {"y0": 1, "x0": 2, "height": 4, "width": 5}
-            with patch("tests.benchmarks.run.ROOT", root):
+            with patch("benchmarks.suite.real.ROOT", root):
                 loaded, evidence, status, reason = _load_case_label(case, label.shape, crop)
                 self.assertIsNone(status)
                 self.assertIsNone(reason)

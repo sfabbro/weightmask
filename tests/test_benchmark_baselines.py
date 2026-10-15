@@ -22,7 +22,8 @@ import unittest
 
 import numpy as np
 
-from tests.benchmarks.run import _mask_stats, _radon_baseline, _simple_hough_baseline
+from benchmarks.suite import scoring
+from benchmarks.suite.scoring import mask_stats, radon_baseline, simple_hough_baseline
 
 SHAPE = (300, 300)
 RMS = np.full(SHAPE, 5.0, dtype=np.float32)
@@ -49,11 +50,11 @@ def _line_pixels(mask, slope=0.5, intercept=40.0):
 
 class TestComparatorsAreRealDetectors(unittest.TestCase):
     def test_simple_hough_finds_a_real_line(self):
-        on = _line_pixels(_simple_hough_baseline(_line_image(), RMS))
+        on = _line_pixels(simple_hough_baseline(_line_image(), RMS))
         self.assertGreater(on / len(XS), 0.9, "a plain Hough transform must recover a clean 260px line")
 
     def test_radon_finds_a_real_line(self):
-        on = _line_pixels(_radon_baseline(_line_image(), RMS))
+        on = _line_pixels(radon_baseline(_line_image(), RMS))
         self.assertGreater(on / len(XS), 0.9, "the matched-filter Radon search must recover the same line")
 
     def test_comparators_import_no_weightmask_detector(self):
@@ -62,9 +63,7 @@ class TestComparatorsAreRealDetectors(unittest.TestCase):
         import inspect
         import textwrap
 
-        from tests.benchmarks import run as bench
-
-        for baseline in (_simple_hough_baseline, _radon_baseline):
+        for baseline in (simple_hough_baseline, radon_baseline):
             # Walk the AST, not the text: these docstrings *name* the stages they
             # replaced, and matching on source would trip over their own history.
             tree = ast.parse(textwrap.dedent(inspect.getsource(baseline)))
@@ -80,19 +79,19 @@ class TestComparatorsAreRealDetectors(unittest.TestCase):
             self.assertNotIn("detect_streaks", called, f"{baseline.__name__} routes through the detector under test")
             for stage in ("_detect_streaks_houghpeaks", "_detect_streaks_contours", "_detect_streaks_mrt_like"):
                 self.assertNotIn(stage, called, f"{baseline.__name__} reuses a production stage")
-            self.assertIs(inspect.getmodule(baseline), bench)
+            self.assertIs(inspect.getmodule(baseline), scoring)
 
 
 class TestComparatorsDoNotManufactureTrails(unittest.TestCase):
     def test_a_single_hot_pixel_is_not_a_trail(self):
         data = np.zeros(SHAPE, dtype=np.float32)
         data[150, 50] = 60.0  # 12 sigma, but it is one pixel
-        for name, baseline in (("simple_hough", _simple_hough_baseline), ("radon", _radon_baseline)):
+        for name, baseline in (("simple_hough", simple_hough_baseline), ("radon", radon_baseline)):
             self.assertLess(int(baseline(data, RMS).sum()), 100, f"{name} turned one hot pixel into a trail")
 
     def test_pure_noise_produces_nothing(self):
         data = np.random.default_rng(0).normal(0.0, 5.0, SHAPE).astype(np.float32)
-        for name, baseline in (("simple_hough", _simple_hough_baseline), ("radon", _radon_baseline)):
+        for name, baseline in (("simple_hough", simple_hough_baseline), ("radon", radon_baseline)):
             self.assertEqual(int(baseline(data, RMS).sum()), 0, f"{name} masked pure noise")
 
     def test_mask_stats_reports_a_precision_of_one_on_a_clean_line(self):
@@ -101,7 +100,7 @@ class TestComparatorsDoNotManufactureTrails(unittest.TestCase):
         truth = np.zeros(SHAPE, dtype=bool)
         truth[100:103, 40:200] = True
         predicted[100:103, 40:200] = True
-        stats = _mask_stats(predicted, truth)
+        stats = mask_stats(predicted, truth)
         self.assertAlmostEqual(stats["precision"], 1.0)
         self.assertAlmostEqual(stats["recall"], 1.0)
         self.assertAlmostEqual(stats["f1"], 1.0)

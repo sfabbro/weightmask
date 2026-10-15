@@ -1,11 +1,4 @@
-import os
-import sys
-
-# Run as `python examples/real_world_robustness.py`: put the repo root on the
-# path so `tests` is importable (same shim as examples/test_real_mef.py).
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, REPO_ROOT)  # noqa: E402
-from tests.simulate_and_test import run_masking_test  # noqa: E402
+from benchmarks.simulate import default_config, run_masking_test
 
 
 def demonstrate_robustness():
@@ -25,11 +18,10 @@ def demonstrate_robustness():
         mask_pct = 0.0
         regime_type = "complex"
 
-    config_path = os.path.join(REPO_ROOT, "weightmask.yml")
     print(f"Goal: Detect artifacts in a field with {Args.stars} stars and Poisson noise.")
 
     # Run masking test
-    metrics = run_masking_test(config_path, Args, save_fits=True)
+    metrics = run_masking_test(default_config(), Args, save_fits=True)
 
     print("\nRobustness Metrics Summary:")
     for name, val in metrics.items():

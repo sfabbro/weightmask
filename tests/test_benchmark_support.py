@@ -8,9 +8,10 @@ import numpy as np
 import pytest
 from scipy.ndimage import binary_dilation
 
-from benchmarks import cr_faint_curves, perf_megacam, streak_inject
-from tests import simulate_and_test as simulation
-from tests.benchmarks import download_data, run
+from benchmarks import cr_faint_curves, download_data, perf_megacam, streak_inject
+from benchmarks import simulate as simulation
+from benchmarks.suite import real, scoring, synthetic
+from benchmarks.suite import run as suite_run
 from weightmask.contract import INVERSE_VARIANCE_SEMANTICS, MASK_POLARITY
 
 
@@ -115,13 +116,13 @@ def test_synthetic_streak_truth_only_marks_injected_support():
 
 def test_synthetic_object_recall_excludes_prior_masks():
     args = SimpleNamespace(size=384, noise=5.0, stars=20, streak=50.0, mask_pct=0.0, regime_type="normal", seed=11)
-    metrics = simulation.run_masking_test("weightmask.yml", args, save_fits=False)
+    metrics = simulation.run_masking_test(simulation.default_config(), args, save_fits=False)
     assert metrics["Objects"][1] >= 0.90
 
 
 def test_complex_component_labels_record_upstream_object_exclusion():
     args = SimpleNamespace(size=256, noise=1.0, stars=0, streak=80.0, mask_pct=0.0, regime_type="complex", seed=7)
-    _, products = simulation.run_masking_test("weightmask.yml", args, save_fits=False, return_products=True)
+    _, products = simulation.run_masking_test(simulation.default_config(), args, save_fits=False, return_products=True)
     component = products["ground_truth"]["streak_components"] == 1
     exclusion = products["streak_exclusion_mask"]
     prediction = products["masks"]["streaks"]
@@ -130,21 +131,17 @@ def test_complex_component_labels_record_upstream_object_exclusion():
     assert not np.any(prediction & exclusion)
 
 
-def test_complex_mode_reaches_simulator(tmp_path):
-    config = tmp_path / "config.yml"
-    config.write_text("{}\n")
+def test_complex_mode_reaches_simulator():
     args = SimpleNamespace(size=256, noise=1, stars=0, streak=2, complex_mode=True, seed=7)
     # Stop at the simulator boundary: no detector work or output files needed.
     with patch.object(simulation, "create_simulated_data", side_effect=RuntimeError("stop")) as generate:
         with pytest.raises(RuntimeError, match="stop"):
-            simulation.run_masking_test(str(config), args, save_fits=False)
+            simulation.run_masking_test({}, args, save_fits=False)
     assert generate.call_args.kwargs["regime_type"] == "complex"
 
 
 def test_simulated_read_noise_excludes_poisson_noise(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    config = tmp_path / "config.yml"
-    config.write_text("{}\n")
     args = SimpleNamespace(size=4, noise=5, stars=0, streak=2, regime_type="complex", seed=7)
     science = np.full((4, 4), 100, np.float32)
     rms = np.full_like(science, np.sqrt(100 + args.noise**2))
@@ -159,7 +156,7 @@ def test_simulated_read_noise_excludes_poisson_noise(tmp_path, monkeypatch):
         patch.object(simulation, "detect_streaks", return_value=mask),
         patch.object(simulation, "estimate_background", return_value=(science, rms)),
     ):
-        simulation.run_masking_test(str(config), args, save_fits=False)
+        simulation.run_masking_test({}, args, save_fits=False)
     assert cosmics.call_args.kwargs["read_noise"] == args.noise
 
 
@@ -168,7 +165,7 @@ def test_halo_only_prediction_has_zero_core_recall():
     truth[4, 4] = True
     halo = binary_dilation(truth, iterations=2)
     prediction = halo & ~truth
-    stats = run._mask_stats(prediction, truth, eval_gt_mask=halo)
+    stats = scoring.mask_stats(prediction, truth, eval_gt_mask=halo)
     assert stats["precision"] == pytest.approx(1)
     assert stats["recall"] == 0
     assert stats["f1"] == 0
@@ -180,10 +177,10 @@ def test_halo_only_prediction_has_zero_core_recall():
 @pytest.mark.parametrize("suite", ["synthetic_v2", "acs_compare", "all"])
 def test_unknown_case_exits_nonzero_without_running_detectors(tmp_path, suite):
     with (
-        patch.object(run, "OUTPUT_ROOT", tmp_path),
-        patch.object(run, "run_masking_test", side_effect=AssertionError("must not evaluate")),
+        patch.object(suite_run, "OUTPUT_ROOT", tmp_path),
+        patch.object(synthetic, "run_masking_test", side_effect=AssertionError("must not evaluate")),
     ):
-        assert run.main(["--suite", suite, "--case", "not-a-case"]) == 1
+        assert suite_run.main(["--suite", suite, "--case", "not-a-case"]) == 1
 
 
 def test_quality_gates_reject_nonfinite_metrics():
@@ -197,7 +194,7 @@ def test_quality_gates_reject_nonfinite_metrics():
         "flux_bias_fraction": np.nan,
         "noise_scale": np.nan,
     }
-    failures = run._quality_gate_failures("fixture", metrics, {})
+    failures = real._quality_gate_failures("fixture", metrics, {})
     for key in ("overmask_fraction", "flux_bias_fraction", "noise_scale"):
         assert any(key in failure for failure in failures)
 
@@ -217,14 +214,13 @@ def test_interrupted_download_is_not_a_successful_cache_entry(tmp_path):
         assert fetch.call_count == 2
 
 
-@pytest.mark.parametrize("quarantine", [download_data._quarantine_invalid_file, perf_megacam._quarantine_invalid])
-def test_repeated_quarantine_preserves_existing_archives(tmp_path, quarantine):
+def test_repeated_quarantine_preserves_existing_archives(tmp_path):
     source = tmp_path / "science.fits"
     usual = tmp_path / "science.fits.invalid"
     usual.write_bytes(b"original archive")
     for payload in (b"first invalid input", b"second invalid input"):
         source.write_bytes(payload)
-        quarantine(source)
+        download_data.quarantine_invalid_file(source)
         assert not source.exists()
         assert usual.read_bytes() == b"original archive"
     assert {path.read_bytes() for path in tmp_path.iterdir()} == {
@@ -263,7 +259,7 @@ def test_sweep_failure_has_nonzero_status_and_deterministic_seeds():
 def test_reference_plane_must_cover_nonzero_crop_origin():
     crop = {"y0": 4, "x0": 4, "height": 4, "width": 4}
     with pytest.raises(ValueError, match="does not cover science crop"):
-        run._crop_reference(np.ones((4, 4)), crop)
+        real._crop_reference(np.ones((4, 4)), crop)
 
 
 def test_dark_injection_uses_production_dark_detector(tmp_path):
@@ -272,11 +268,11 @@ def test_dark_injection_uses_production_dark_detector(tmp_path):
     residual[3, 3] = 20
     fitsio.write(str(dark), residual)
     with (
-        patch.object(run, "ROOT", tmp_path),
-        patch.object(run, "_load_repo_config", return_value={"dark_masking": {"hot_sigma": 8}}),
-        patch.object(run, "detect_cosmic_rays", return_value=np.zeros((8, 8), bool)),
+        patch.object(real, "ROOT", tmp_path),
+        patch.object(real, "load_config", return_value={"dark_masking": {"hot_sigma": 8}}),
+        patch.object(real, "detect_cosmic_rays", return_value=np.zeros((8, 8), bool)),
     ):
-        _, products, baselines = run._evaluate_dark_injection(
+        _, products, baselines = real._evaluate_dark_injection(
             {"case_id": "fixture", "dark_local_path": "dark.fits"}, np.ones((8, 8), np.float32), {}, True
         )
     assert products["pred_bad"][3, 3]
@@ -287,7 +283,9 @@ def test_dark_injection_uses_production_dark_detector(tmp_path):
 
 def test_dark_manifest_selects_science_and_does_not_claim_fake_comparators():
     case = next(
-        case for case in run.load_manifest("megacam_real")["cases"] if case["label_recipe"] == "dark_injection_v1"
+        case
+        for case in download_data.load_manifest("megacam_real")["cases"]
+        if case["label_recipe"] == "dark_injection_v1"
     )
     assert "Observation.type = 'OBJECT'" in case["cadc_query"]
     assert not case["comparators"]
@@ -313,14 +311,16 @@ def test_synthetic_gates_reject_nonfinite_scores_without_benchmark(tmp_path, met
     }
     metrics = {"Objects": (1, np.nan if metric == "object_recall" else 1)}
     with (
-        patch.object(run, "OUTPUT_ROOT", tmp_path),
-        patch.object(run, "run_masking_test", return_value=(metrics, products)),
-        patch.object(run, "_mask_stats", return_value={"f1": np.nan if metric == "streak_f1" else 1}),
+        patch.object(synthetic, "OUTPUT_ROOT", tmp_path),
+        patch.object(synthetic, "run_masking_test", return_value=(metrics, products)),
+        patch.object(synthetic, "mask_stats", return_value={"f1": np.nan if metric == "streak_f1" else 1}),
         patch.object(
-            run, "_benchmark_synthetic_bad_pixels", return_value={"f1": np.nan if metric == "bad_pixel_f1" else 1}
+            synthetic,
+            "_benchmark_synthetic_bad_pixels",
+            return_value={"f1": np.nan if metric == "bad_pixel_f1" else 1},
         ),
     ):
-        summary = run.run_synthetic_v2(selected_cases={"synthetic_sparse"})
+        summary = synthetic.run_synthetic_v2(selected_cases={"synthetic_sparse"})
     assert summary["gate_failures"]
 
 

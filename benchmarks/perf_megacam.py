@@ -39,6 +39,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from benchmarks import perf_protocol
+from benchmarks.download_data import download_http, quarantine_invalid_file, validate_case_file
+
 PERF_DATA_DIR = ROOT / "benchmark_data" / "megacam" / "perf"
 OUT_DIR = ROOT / "test_outputs" / "perf"
 EXPOSURES_JSON = OUT_DIR / "exposures.json"
@@ -84,23 +86,8 @@ def _safe_id(publisher_id: str) -> str:
     return s
 
 
-def _quarantine_invalid(path: Path) -> None:
-    from tests.benchmarks.download_data import _quarantine_invalid_file
-
-    _quarantine_invalid_file(path)
-
-
-def _download_http(url: str, out_path: Path) -> bool:
-    from tests.benchmarks.download_data import download_http
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    return download_http(url, out_path)
-
-
 def _validate_megacam(path: Path) -> tuple[bool, str | None]:
     """Reuse the manifest INSTRUME/DETECTOR check via validate_case_file."""
-    from tests.benchmarks.download_data import validate_case_file
-
     return validate_case_file({"expected_instrument": "MegaPrime", "expected_detector": "MegaCam"}, str(path))
 
 
@@ -277,8 +264,9 @@ def resolve_exposures(force: bool = False) -> list[dict]:
                 if url is not None:
                     candidates.append(url)
                 ok = False
+                out_path.parent.mkdir(parents=True, exist_ok=True)
                 for cand in candidates:
-                    if _download_http(cand, out_path):
+                    if download_http(cand, out_path):
                         ok = True
                         break
                 if not ok:
@@ -286,7 +274,7 @@ def resolve_exposures(force: bool = False) -> list[dict]:
             valid, reason = _validate_megacam(out_path)
             if not valid:
                 print(f"  Validation failed for {safe}: {reason}")
-                _quarantine_invalid(out_path)
+                quarantine_invalid_file(out_path)
                 continue
             exptime = _exptime_of_file(out_path)
             print(f"  {safe}: EXPTIME={exptime}")
@@ -1443,9 +1431,7 @@ def main(argv=None) -> int:
     if flat:
         if not Path(flat).exists():
             raise SystemExit(f"--flat file not found: {flat}")
-        from tests.benchmarks.download_data import validate_case_file
-
-        valid, reason = validate_case_file({"expected_instrument": "MegaPrime", "expected_detector": "MegaCam"}, flat)
+        valid, reason = _validate_megacam(flat)
         if not valid:
             raise SystemExit(f"--flat validation failed: {reason}")
         (OUT_DIR / "flats.json").write_text(json.dumps({"file": os.path.relpath(flat, ROOT)}, indent=2) + "\n")

@@ -8,15 +8,8 @@ from urllib.request import urlretrieve
 
 import fitsio
 
-try:
-    from astroquery.cadc import Cadc
-    from astroquery.mast import Observations
-except ImportError:
-    Cadc = None
-    Observations = None
-
-ROOT = Path(__file__).resolve().parents[2]
-MANIFEST_DIR = Path(__file__).resolve().parent / "manifests"
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST_DIR = Path(__file__).resolve().parent / "suite" / "manifests"
 
 
 def load_manifest(suite_name):
@@ -58,7 +51,7 @@ def validate_case_file(case, path):
     return True, None
 
 
-def _quarantine_invalid_file(path):
+def quarantine_invalid_file(path):
     invalid_path = f"{path}.invalid"
     try:
         if os.path.exists(invalid_path):
@@ -92,10 +85,6 @@ def download_http(url, out_path):
 
 
 def download_cadc(cadc_id, out_path):
-    if not Cadc:
-        print("  Error: astroquery not installed. Cannot download from CADC.")
-        return False
-
     if os.path.exists(out_path):
         print(f"  Already exists: {out_path}")
         return True
@@ -117,13 +106,12 @@ def download_cadc(cadc_id, out_path):
 
 
 def download_cadc_query(query, out_path):
-    if not Cadc:
-        print("  Error: astroquery not installed.")
-        return False
-
     if os.path.exists(out_path):
         print(f"  Already exists: {out_path}")
         return True
+
+    # astroquery is not among pod_run.REQUIRED_IMPORTS, and perf_megacam imports this module in pods.
+    from astroquery.cadc import Cadc
 
     print("  Executing CADC query ...")
     cadc = Cadc()
@@ -141,13 +129,11 @@ def download_cadc_query(query, out_path):
 
 
 def download_mast(mast_id, product_name, out_path, proposal_id=None):
-    if not Observations:
-        print("  Error: astroquery not installed. Cannot download from MAST.")
-        return False
-
     if os.path.exists(out_path):
         print(f"  Already exists: {out_path}")
         return True
+
+    from astroquery.mast import Observations
 
     print(f"  Querying MAST for observation: {mast_id} (Proposal: {proposal_id}) ...")
     try:
@@ -218,7 +204,7 @@ def process_suite(suite_name):
                 print(f"  Already exists and validated: {out_path}")
                 continue
             print(f"  Existing file failed validation: {reason}")
-            _quarantine_invalid_file(out_path)
+            quarantine_invalid_file(out_path)
 
         success = False
         if source == "http":
@@ -244,7 +230,7 @@ def process_suite(suite_name):
         valid, reason = validate_case_file(case, out_path)
         if not valid:
             print(f"  Downloaded file failed validation: {reason}")
-            _quarantine_invalid_file(out_path)
+            quarantine_invalid_file(out_path)
             print(f"  FAILED to download valid data for {case_id}")
             succeeded = False
     return succeeded

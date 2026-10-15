@@ -891,7 +891,7 @@ def test_perf_failed_hdus_are_a_failure_and_sweep_preserves_flat(tmp_path):
         patch.object(perf_megacam, "OUT_DIR", tmp_path / "outputs"),
         patch.object(perf_megacam, "resolve_exposures", return_value=[rec]),
         patch.object(perf_megacam, "_process_one_exposure", side_effect=process),
-        patch("tests.benchmarks.download_data.validate_case_file", return_value=(True, None)),
+        patch.object(perf_megacam, "_validate_megacam", return_value=(True, None)),
     ):
         code = perf_megacam.main(["--flat", str(flat), "--no-cprofile", "--config-set", "variance.default_gain=2"])
     assert code == 1

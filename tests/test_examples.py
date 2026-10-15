@@ -88,11 +88,11 @@ def test_http_success_with_truncated_fits_preserves_existing_science(tmp_path, m
     assert sorted(path.name for path in tmp_path.iterdir()) == [target.name]
 
 
-def test_robustness_example_finds_config_outside_repo(tmp_path, monkeypatch):
+def test_robustness_example_uses_packaged_config_outside_repo(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     def run(config, *args, **kwargs):
-        assert Path(config).is_file()
+        assert "streak_masking" in config
         return {"Streaks": (0.0, 0.0)}
 
     with patch.object(robustness, "run_masking_test", side_effect=run):

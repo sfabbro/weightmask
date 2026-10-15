@@ -1,11 +1,16 @@
 import argparse
 import os
+import traceback
 
 import fitsio
 import numpy as np
+import sep
 import yaml
+from scipy.ndimage import binary_dilation
+from skimage.draw import disk, line
 
 from weightmask.background import estimate_background
+from weightmask.config import default_config_text
 from weightmask.cosmics import detect_cosmic_rays
 from weightmask.objects import detect_objects
 from weightmask.satur import detect_saturated_pixels, grow_bleed_trails
@@ -40,8 +45,6 @@ def _generate_background(size, x, y, regime_type):
 
 
 def _add_stars(data, gt, size, x, y, num_stars, regime_type, rng):
-    from skimage.draw import disk
-
     center_x, center_y = size / 2, size / 2
     for _ in range(num_stars):
         cx, cy = rng.integers(20, size - 20, size=2)
@@ -82,8 +85,6 @@ def _add_stars(data, gt, size, x, y, num_stars, regime_type, rng):
 
 
 def _add_saturated_stars(data, gt, size, x, y, regime_type):
-    from skimage.draw import disk
-
     cx_sat, cy_sat = int(size * 0.3), int(size * 0.7)
     flux_sat = 500000
     sigma_sat = 4.0 if regime_type == "normal" else 4.5
@@ -127,8 +128,6 @@ def _add_cosmic_rays(data, gt, size, rng):
 
 
 def _add_streaks(data, gt, size, streak_flux, regime_type):
-    from skimage.draw import line
-
     def mark(i, j, radius, component, centerline=False):
         gt["streak"][max(0, i - radius) : min(size, i + radius + 1), max(0, j - radius) : min(size, j + radius + 1)] = (
             True
@@ -257,20 +256,14 @@ def evaluate_mask(pred_mask, gt_mask, name, pre_mask=None):
         # Objects have dynamic halos based on flux in the weightmask.
         # A tiny ground truth disk (r=2) will classify all the correct halo masking as False Positives.
         # We aggressively dilate the ground truth mask for evaluation to cover expected halos.
-        from scipy.ndimage import binary_dilation
-
         g_mask_eval = binary_dilation(g_mask, iterations=6)  # Allow up to 6px radius of 'true' halo
     elif name == "Saturation":
         # Saturation bleed trails are grown and dilated horizontally by 2px for safety.
         # Dilate ground truth horizontally by 2px for evaluation.
-        from scipy.ndimage import binary_dilation
-
         g_mask_eval = binary_dilation(g_mask, structure=np.ones((1, 5), dtype=bool))
     elif name == "Streaks":
         # Streaks are dilated by 2px for safety.
         # Dilate ground truth by 2px for evaluation.
-        from scipy.ndimage import binary_dilation
-
         g_mask_eval = binary_dilation(g_mask, iterations=2)
     else:
         g_mask_eval = g_mask
@@ -338,10 +331,11 @@ def _benchmark_gate_failures(results):
     return failures
 
 
-def run_masking_test(config_path, args, save_fits=True, return_products=False):
-    with open(config_path, "r") as f:
-        config = yaml.safe_load(f)
+def default_config():
+    return yaml.safe_load(default_config_text())
 
+
+def run_masking_test(config, args, save_fits=True, return_products=False):
     sci_data, bkg_rms, gt = create_simulated_data(
         size=args.size,
         noise_level=args.noise,
@@ -351,8 +345,6 @@ def run_masking_test(config_path, args, save_fits=True, return_products=False):
         seed=getattr(args, "seed", None),
     )
     existing_mask = np.zeros_like(sci_data, dtype=bool)
-
-    import sep
 
     sep.set_extract_pixstack(500000)  # Increase limit for heavily masked fields
 
@@ -556,6 +548,7 @@ def run_auto_sweep(report_file=None, seed=0):
         },
     ]
 
+    config = default_config()
     results = {}
     for index, r in enumerate(regimes):
         print(f"\n>>> REGIME: {r['name']}")
@@ -577,12 +570,10 @@ def run_auto_sweep(report_file=None, seed=0):
         args.seed = seed + index
 
         try:
-            metrics = run_masking_test("weightmask.yml", args, save_fits=False)
+            metrics = run_masking_test(config, args, save_fits=False)
             results[r["name"]] = metrics
         except Exception as e:
             print(f"  Regime {r['name']} failed: {e}")
-            import traceback
-
             traceback.print_exc()
 
     print("\n" + "=" * 50)
@@ -656,4 +647,4 @@ if __name__ == "__main__":
     if args.auto_sweep:
         raise SystemExit(run_auto_sweep(report_file=args.report, seed=args.seed))
     else:
-        run_masking_test("weightmask.yml", args, save_fits=True)
+        run_masking_test(default_config(), args, save_fits=True)
