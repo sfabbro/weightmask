@@ -253,15 +253,6 @@ the same version. Partial-release recovery is manual.
 
 ## Historical CANFAR campaign
 
-`benchmarks/canfar_experiments/manifest.json` is a pinned historical manifest,
-not a current campaign configuration. It remains in the tree for reproducible
-analysis. Setup stages the versioned, SHA-256-pinned current runner
-(`runner.sha256`) and validator (`runner.validator_sha256`) in the bootstrap
-checkout first; each job then clones the pinned science checkout in a
-separate working directory. The CANFAR submission wrappers validate each selected group against
-the canonical configuration schema, reject removed overrides, unresolved E0
-inputs, multi-flat E7 submissions without an explicit mapping, and the
-unfinished E8 winner group. Bootstrap setup also requires the versioned
-provenance-bearing `run_one.sh`. Each run logs the manifest content hash, the
-manifest's pinned code SHA, the requested checkout ref, and the checked-out
-commit SHA in its result metrics, failing on mismatches.
+The September 2026 CANFAR experiment campaign (manifest, `submit_all.sh`/`run_one.sh`
+launchers, and the later `submit_gate.sh`/`gate_one.sh` gate runner) was removed
+after commit `3d27bd6`; check out that commit to reproduce it.
