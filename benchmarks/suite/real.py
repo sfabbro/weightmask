@@ -1,9 +1,8 @@
-import hashlib
-
 import fitsio
 import numpy as np
 
 from benchmarks.download_data import validate_case_file
+from benchmarks.release_evidence import sha256
 from benchmarks.simulate import METRIC_REVISION
 from benchmarks.suite.scoring import (
     OUTPUT_ROOT,
@@ -233,14 +232,6 @@ def _crop_reference(array, crop):
     return array[y0:y1, x0:x1]
 
 
-def _sha256_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _label_artifact(case):
     artifact = case.get("label_artifact")
     if not isinstance(artifact, dict):
@@ -268,7 +259,7 @@ def _validate_science_pin(case, case_path):
     expected = artifact["science_sha256"]
     if not _valid_sha256(expected):
         return None, "label_artifact science_sha256 is not a lowercase SHA-256 digest"
-    actual = _sha256_file(case_path)
+    actual = sha256(case_path)
     if actual != expected:
         return actual, f"science SHA-256 mismatch: expected {expected}, got {actual}"
     return actual, None
@@ -293,7 +284,7 @@ def _load_case_label(case, science_shape, crop):
             "invalid_label_provenance",
             "label_artifact sha256 is not pinned to a lowercase SHA-256 digest",
         )
-    actual_hash = _sha256_file(label_path)
+    actual_hash = sha256(label_path)
     if actual_hash != expected_hash:
         return (
             None,

@@ -9,6 +9,8 @@ import shutil
 import statistics
 from pathlib import Path
 
+from benchmarks.release_evidence import sha256
+
 THREAD_VARIABLES = (
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
@@ -81,14 +83,6 @@ def cleanup_cache_directory(path: str | Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def sha256_path(path: str | Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def logical_config_hash(path: str | Path, ephemeral_paths=()) -> str:
     text = Path(path).read_text()
     for ephemeral in ephemeral_paths:
@@ -105,7 +99,7 @@ def logical_config_hash(path: str | Path, ephemeral_paths=()) -> str:
 
 
 def _hashed_inputs(paths) -> list[dict[str, str]]:
-    return [{"path": str(Path(path)), "sha256": sha256_path(path)} for path in paths]
+    return [{"path": str(Path(path)), "sha256": sha256(path)} for path in paths]
 
 
 def _hashed_configs(paths) -> list[dict[str, str]]:
@@ -189,10 +183,7 @@ def make_report(
             raise ValueError(f"warm samples for {arm} require at least {repeats} warm samples")
     if not samples.get("cold") or any(not values for values in samples["cold"].values()):
         raise ValueError("each arm requires a separate cold sample")
-    results = {
-        cache: {arm: summarize(values) for arm, values in arms.items()}
-        for cache, arms in samples.items()
-    }
+    results = {cache: {arm: summarize(values) for arm, values in arms.items()} for cache, arms in samples.items()}
     return {
         "instrument": instrument,
         "protocol": {

@@ -403,10 +403,10 @@ TSV_COLUMNS = [
 ]
 
 
-def format_tsv(rows):
-    lines = ["\t".join(TSV_COLUMNS)]
+def format_tsv(rows, columns=TSV_COLUMNS):
+    lines = ["\t".join(columns)]
     for row in rows:
-        lines.append("\t".join(str(row.get(column, "")) for column in TSV_COLUMNS))
+        lines.append("\t".join(str(row.get(column, "")) for column in columns))
     return "\n".join(lines)
 
 

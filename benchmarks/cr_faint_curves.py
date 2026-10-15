@@ -30,6 +30,7 @@ import yaml
 from scipy.ndimage import binary_dilation
 
 from benchmarks.production_inputs import capture_detector_calls, production_gain_read_noise
+from benchmarks.streak_inject import format_tsv
 from weightmask.config import default_config_text
 
 
@@ -258,13 +259,6 @@ TSV_COLUMNS = [
 ]
 
 
-def format_tsv(rows):
-    lines = ["\t".join(TSV_COLUMNS)]
-    for row in rows:
-        lines.append("\t".join(str(row.get(column, "")) for column in TSV_COLUMNS))
-    return "\n".join(lines)
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("exposure", nargs="?")
@@ -377,10 +371,10 @@ def main(argv=None):
             )
     if args.out:
         with open(args.out, "w") as handle:
-            handle.write(format_tsv(rows) + "\n")
+            handle.write(format_tsv(rows, TSV_COLUMNS) + "\n")
         print(f"wrote {len(rows)} rows to {args.out}")
     elif not args.summary_only:
-        print(format_tsv(rows))
+        print(format_tsv(rows, TSV_COLUMNS))
     return 0
 
 

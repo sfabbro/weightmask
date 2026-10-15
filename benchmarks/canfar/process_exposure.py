@@ -42,7 +42,6 @@ import os
 import subprocess
 import threading
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 
 import fitsio
@@ -50,6 +49,7 @@ import numpy as np
 import yaml
 
 from benchmarks.canfar import pod_run
+from benchmarks.release_evidence import sha256, utc_now
 from weightmask import cli, mef
 from weightmask.cli import determine_output_paths
 from weightmask.config import default_config_text
@@ -90,18 +90,6 @@ def probe(url: str) -> int | None:
     )
     code = (proc.stdout or "").strip()
     return int(code) if code.isdigit() else None
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def sha256_of(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def mask_bit_counts(mask_path: Path | str, quality_bits: dict[str, int] | None = None) -> list[dict]:
@@ -243,7 +231,7 @@ def main(argv=None) -> int:
     bytes_on_disk = exposure.stat().st_size
     print(f"[process] exposure {exposure} {bytes_on_disk} B", flush=True)
     record["exposure_bytes"] = bytes_on_disk
-    record["exposure_sha256"] = sha256_of(exposure)
+    record["exposure_sha256"] = sha256(exposure)
     save_record()
 
     # --- 2. which HDUs ---------------------------------------------------------------
@@ -283,7 +271,7 @@ def main(argv=None) -> int:
                 config = yaml.safe_load(handle)
         else:
             config = yaml.safe_load(default_config_text())
-        config = _deep_merge(config, {"output_params": {"compress": True}})
+        config["output_params"] = {**(config.get("output_params") or {}), "compress": True}
         config_digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
         record["config_sha256"] = config_digest
         record["compress"] = True
@@ -341,7 +329,7 @@ def main(argv=None) -> int:
     # --- 4. the reviewable summary ---------------------------------------------------
     if mask_path.exists():
         record["mask_bytes"] = mask_path.stat().st_size
-        record["mask_sha256"] = sha256_of(mask_path)
+        record["mask_sha256"] = sha256(mask_path)
         rows = write_stats(mask_path, out / f"{options.obsid}.hdu_stats.tsv")
         record["hdu_stats"] = rows
     else:
@@ -357,16 +345,6 @@ def main(argv=None) -> int:
     save_record(status="ok" if n_ok == len(hdus) else "partial", finished_at=utc_now())
     print(f"[process] done: {options.obsid} -> {out}", flush=True)
     return 0
-
-
-def _deep_merge(base: dict, override: dict) -> dict:
-    merged = dict(base)
-    for key, value in override.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = _deep_merge(merged[key], value)
-        else:
-            merged[key] = value
-    return merged
 
 
 if __name__ == "__main__":

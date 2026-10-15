@@ -17,7 +17,6 @@ Usage (in a pod, from the staged tree):
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from pathlib import Path
@@ -25,6 +24,7 @@ from pathlib import Path
 import fitsio
 import numpy as np
 
+from benchmarks.release_evidence import sha256
 from weightmask.contract import QUALITY_BITS
 
 RESULTS_ROOT = "/arc/projects/mlao/cfhtcast/weightmask-perf/results"
@@ -56,14 +56,6 @@ SUMMARY_COLUMNS = (
     ("stats_match", None),
     ("error", None),
 )
-
-
-def sha256_of(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def read_stats_table(path: Path) -> tuple[dict[int, dict[str, int]], list[str]]:
@@ -142,7 +134,7 @@ def summarise(obsid: str, directory: Path, bits: dict[str, int]) -> dict[str, ob
     stats, stats_header = read_stats_table(directory / f"{obsid}.hdu_stats.tsv")
 
     record["mask_bytes"] = mask.stat().st_size
-    record["digest_match"] = sha256_of(mask) == (record.get("run") or {}).get("mask_sha256")
+    record["digest_match"] = sha256(mask) == (record.get("run") or {}).get("mask_sha256")
     record["recomputed_rows"] = len(good)
     record["holes"] = sum(1 for row in rows if "error" in row)
     record["mses"] = [row.get("error") for row in rows if "error" in row][:5]

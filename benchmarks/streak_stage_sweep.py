@@ -24,11 +24,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
-import json
 import os
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor
 
 import fitsio
 import numpy as np
@@ -37,13 +35,12 @@ from scipy import ndimage as ndi
 
 import weightmask.streaks as ST
 from benchmarks.production_inputs import capture_detector_inputs, streak_config
-from benchmarks.streak_recall_floor import build_stage_evidence
+from benchmarks.streak_recall_floor import build_stage_evidence, load_amp, run_jobs
 from weightmask.config import default_config_text
 from weightmask.utils import rms_valid_mask, robust_rms
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(REPO, "benchmark_data", "megacam")
-FLAT = os.path.join(DATA, "perf", "flat_08Bm01_r.fits.fz")
 
 EXPOSURES = [
     ("long/996195p.fits.fz", "996195p"),
@@ -113,14 +110,7 @@ def run_one(job):
     path, hdu, exposure = job
     out = {"exposure": exposure, "hdu": int(hdu), "error": None}
     try:
-        with fitsio.FITS(path) as handle:
-            science = np.ascontiguousarray(handle[hdu].read().astype(np.float32))
-            header = handle[hdu].read_header()
-        flat = None
-        if os.path.exists(FLAT):
-            with fitsio.FITS(FLAT) as handle:
-                if hdu < len(handle) and handle[hdu].read().shape == science.shape:
-                    flat = np.ascontiguousarray(handle[hdu].read().astype(np.float32))
+        science, header, flat = load_amp(path, hdu)
         cfg = yaml.safe_load(default_config_text())
         scfg = streak_config(cfg)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -225,19 +215,12 @@ def main(argv=None):
         )
         return 2
     print(f"{len(jobs)} HDUs across {len({j[2] for j in jobs})} exposures; required amps {sorted(REQUIRED)} present")
-    results = []
-    started = time.time()
-    with ProcessPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        for index, record in enumerate(pool.map(run_one, jobs), 1):
-            results.append(record)
-            flag = record["error"] or f"{record['mask_px']:6d}px {record['streak_s']:5.1f}s"
-            print(f"  [{index:2d}/{len(jobs)}] {record['exposure']}:{record['hdu']:<3d} {flag}", flush=True)
-    print(f"done in {time.time() - started:.0f}s", flush=True)
-    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    with open(args.out, "w") as handle:
-        json.dump(results, handle, indent=1)
-    print("wrote", args.out)
-    return int(any(record.get("error") for record in results))
+
+    def describe(index, record):
+        flag = record["error"] or f"{record['mask_px']:6d}px {record['streak_s']:5.1f}s"
+        return f"  [{index:2d}/{len(jobs)}] {record['exposure']}:{record['hdu']:<3d} {flag}"
+
+    return run_jobs(run_one, jobs, args.workers, args.out, describe)
 
 
 if __name__ == "__main__":

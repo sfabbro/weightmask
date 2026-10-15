@@ -36,6 +36,7 @@ from pathlib import Path
 
 from benchmarks import perf_protocol
 from benchmarks.download_data import download_http, quarantine_invalid_file, validate_case_file
+from benchmarks.release_evidence import sha256
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -643,10 +644,10 @@ def _provenance(records: list[dict], config_overrides: dict, flat: str | None, t
     for record in records:
         path = ROOT / record["file"] if not Path(record["file"]).is_absolute() else Path(record["file"])
         if path.exists():
-            inputs.append({"path": str(path), "sha256": perf_protocol.sha256_path(path)})
-    configuration = [{"path": str(CONFIG_PATH), "sha256": perf_protocol.sha256_path(CONFIG_PATH)}]
+            inputs.append({"path": str(path), "sha256": sha256(path)})
+    configuration = [{"path": str(CONFIG_PATH), "sha256": sha256(CONFIG_PATH)}]
     if flat and Path(flat).exists():
-        configuration.append({"path": str(Path(flat)), "sha256": perf_protocol.sha256_path(flat)})
+        configuration.append({"path": str(Path(flat)), "sha256": sha256(flat)})
     return {
         "input_hashes": inputs,
         "configuration_hashes": configuration,

@@ -154,6 +154,35 @@ def verify_stage_evidence(artifact, input_data, config, source_paths=None):
     return True
 
 
+def load_amp(path, hdu):
+    """One HDU's science and header, plus the same flat HDU when its shape matches."""
+    with fitsio.FITS(path) as handle:
+        science = np.ascontiguousarray(handle[hdu].read().astype(np.float32))
+        header = handle[hdu].read_header()
+    flat = None
+    if os.path.exists(FLAT):
+        with fitsio.FITS(FLAT) as handle:
+            if hdu < len(handle) and handle[hdu].read().shape == science.shape:
+                flat = np.ascontiguousarray(handle[hdu].read().astype(np.float32))
+    return science, header, flat
+
+
+def run_jobs(worker, jobs, workers, out, describe):
+    """Map ``worker`` over ``jobs`` in a process pool, write the records, return the exit code."""
+    results = []
+    started = time.time()
+    with ProcessPoolExecutor(max_workers=max(1, workers)) as pool:
+        for index, record in enumerate(pool.map(worker, jobs), 1):
+            results.append(record)
+            print(describe(index, record), flush=True)
+    print(f"done in {time.time() - started:.0f}s", flush=True)
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    with open(out, "w") as handle:
+        json.dump(results, handle, indent=1)
+    print("wrote", out)
+    return int(any(record.get("error") for record in results))
+
+
 def run_one(job):
     path, hdu, label, sigmas, lengths, seeds, disable, dashed_kinds = job
     out = {
@@ -164,14 +193,7 @@ def run_one(job):
         "rows": [],
     }
     try:
-        with fitsio.FITS(path) as handle:
-            science = np.ascontiguousarray(handle[hdu].read().astype(np.float32))
-            header = handle[hdu].read_header()
-        flat = None
-        if os.path.exists(FLAT):
-            with fitsio.FITS(FLAT) as handle:
-                if hdu < len(handle) and handle[hdu].read().shape == science.shape:
-                    flat = np.ascontiguousarray(handle[hdu].read().astype(np.float32))
+        science, header, flat = load_amp(path, hdu)
         cfg = yaml.safe_load(default_config_text())
         scfg = streak_config(cfg)
         # Marginal-value measurement: switch a named stage off and re-run the same
@@ -264,18 +286,13 @@ def main(argv=None):
         f"disabled stages: {args.disable or 'none'}",
         flush=True,
     )
-    results = []
-    started = time.time()
-    with ProcessPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        for record in pool.map(run_one, jobs):
-            results.append(record)
-            print(f"  {record['exposure']}:{record['hdu']} done ({len(record.get('rows', []))} rows)", flush=True)
-    print(f"done in {time.time() - started:.0f}s", flush=True)
-    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    with open(args.out, "w") as handle:
-        json.dump(results, handle, indent=1)
-    print("wrote", args.out)
-    return int(any(record.get("error") for record in results))
+    return run_jobs(
+        run_one,
+        jobs,
+        args.workers,
+        args.out,
+        lambda _, record: f"  {record['exposure']}:{record['hdu']} done ({len(record.get('rows', []))} rows)",
+    )
 
 
 if __name__ == "__main__":
