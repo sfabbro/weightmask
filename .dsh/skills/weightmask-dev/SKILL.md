@@ -28,7 +28,6 @@ measurement, forced photometry, profile fitting, difference imaging). See `docs/
 - Default streak detector is `auto_ground` (binned Hough-peak extractor,
   elongated-contour morphology, trail-aligned strip refinement, brightness and
   pre-masked vetoes, profile width gate, and conditional sparse RANSAC).
-- Frangi comparison lives in `benchmarks/frangi_legacy.py` — not in the package.
 - Bad pixels from flats, non-finite science pixels and DATASEC-exterior regions (`NO_DATA`), saturation/bleed
   trails, cosmic rays, objects, and linear streaks.
 

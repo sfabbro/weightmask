@@ -153,9 +153,6 @@ retained in [`detector_audit.md`](detector_audit.md) and the corresponding
 historical changelog section; current benchmark commands are not reproductions
 of that chronology.
 
-Frangi-ridge comparison code is not in the package; it lives in
-`benchmarks/frangi_legacy.py`.
-
 **Config.** `streak_masking`.
 
 ## Inverse variance, weight, and confidence

@@ -7,13 +7,20 @@ pulls on pixels unmasked in BOTH versions.
 Reports std, robust sigma, tail fractions, KS distance, and quantiles.
 
 Usage:
-    pixi run python benchmarks/weight_pull_compare.py <pid> <hdu> [pid hdu ...]
+    pixi run python -m benchmarks.weight_pull_compare --downloads DIR --products DIR \
+        --flat-map MAP [--flat-map MAP ...] <pid> <hdu> [pid hdu ...]
 """
 
+import argparse
 import os
-import sys
 
+import fitsio
 import numpy as np
+import yaml
+from scipy.stats import kstest
+
+from weightmask.config import default_config_text
+from weightmask.mef import process_hdu
 
 
 def gaussian_pulls(science, sky, inverse_variance, mask=None):
@@ -93,8 +100,6 @@ def _validate_product_header(header, artifact, semantics):
 
 
 def pull_stats(pull):
-    from scipy.stats import kstest
-
     v = pull[np.isfinite(pull)]
     out = {
         "n": int(v.size),
@@ -110,27 +115,30 @@ def pull_stats(pull):
     return out
 
 
-def main():
-    import fitsio
-    import yaml
-
-    pairs = [(sys.argv[i], int(sys.argv[i + 1])) for i in range(1, len(sys.argv), 2)]
-    dl = "/scratch/sfabbro/downloads"
-    wmd = "/arc/projects/mlao/cfhtcast/cfhtcast-data/wm"
-    cfg = yaml.safe_load(open("weightmask.yml"))
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--downloads", required=True, help="directory holding <pid>.fits.fz science exposures")
+    parser.add_argument("--products", required=True, help="directory holding the old <pid>.{ivar,mask,sky}.fits")
+    parser.add_argument("--flat-map", action="append", required=True, help="pid->flat TSV; repeat, first wins")
+    parser.add_argument("pairs", nargs="+", help="pid hdu [pid hdu ...]")
+    args = parser.parse_args(argv)
+    if len(args.pairs) % 2:
+        parser.error("pairs must be <pid> <hdu> repeated")
+    pairs = [(args.pairs[i], int(args.pairs[i + 1])) for i in range(0, len(args.pairs), 2)]
+    dl = args.downloads
+    wmd = args.products
+    cfg = yaml.safe_load(default_config_text())
     flat_of = {}
-    with open("/arc/projects/mlao/cfhtcast/cfhtcast-data/flat_map_22_only.txt") as fh:
-        fh.readline()
-        for line in fh:
-            p = line.rstrip("\n").split("\t")
-            if len(p) >= 3:
-                flat_of[p[0]] = p[2]
-    with open("/arc/projects/mlao/cfhtcast/cfhtcast-data/flat_map.txt") as fh:
-        fh.readline()
-        for line in fh:
-            p = line.rstrip("\n").split("\t")
-            if len(p) >= 3:
-                flat_of.setdefault(p[0], p[2])
+    for path in args.flat_map:
+        entries = {}
+        with open(path) as fh:
+            fh.readline()
+            for line in fh:
+                p = line.rstrip("\n").split("\t")
+                if len(p) >= 3:
+                    entries[p[0]] = p[2]
+        for pid, flat in entries.items():
+            flat_of.setdefault(pid, flat)
 
     agg = {"old": [], "new": []}
     for pid, hdu in pairs:
@@ -155,8 +163,6 @@ def main():
             om = old_mask_hdu.read()
             osky = old_sky_hdu.read().astype(np.float64)
         with fitsio.FITS(f"{dl}/{pid}.fits.fz") as hi, fitsio.FITS(flat_of[pid]) as hf:
-            from weightmask.mef import process_hdu
-
             science_hdu = hi[hdu]
             flat_hdu = _matching_hdu(hf, science_header)
             res = process_hdu(science_hdu, flat_hdu, cfg, hdu, tile_size=1024)

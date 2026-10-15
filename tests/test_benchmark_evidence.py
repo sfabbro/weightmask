@@ -13,7 +13,6 @@ from astropy.io import fits
 from benchmarks import (
     cr_faint_curves,
     exposure_time,
-    mine_trail_candidates,
     perf_megacam,
     poloka_tracks,
     streak_inject,
@@ -733,10 +732,10 @@ def test_product_comparison_numeric_tolerance_is_dtype_aware_and_bounded(tmp_pat
     assert perf_megacam._compare_products(current, baseline)["ok"] is False
 
 
-def test_mine_trail_candidates_rejects_missing_or_ambiguous_mask_match():
+def test_weight_pull_rejects_missing_or_ambiguous_product_match():
     target = fits.Header({"CCDNAME": "A"})
     with pytest.raises(ValueError):
-        mine_trail_candidates._matching_hdu(fits.HDUList([fits.PrimaryHDU()]), target)
+        weight_pull_compare._matching_hdu(fits.HDUList([fits.PrimaryHDU()]), target)
     duplicate = fits.HDUList(
         [
             fits.PrimaryHDU(),
@@ -747,7 +746,7 @@ def test_mine_trail_candidates_rejects_missing_or_ambiguous_mask_match():
     duplicate[1].header["CCDNAME"] = "A"
     duplicate[2].header["CCDNAME"] = "A"
     with pytest.raises(ValueError):
-        mine_trail_candidates._matching_hdu(duplicate, target)
+        weight_pull_compare._matching_hdu(duplicate, target)
 
 
 def test_weight_pull_rejects_normalized_weight_as_inverse_variance():
