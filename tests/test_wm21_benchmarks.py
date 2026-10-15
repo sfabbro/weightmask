@@ -3,7 +3,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from benchmarks import cr_faint_curves, curate_trail_truth, poloka_tracks, score_trail_truth, streak_inject
+from benchmarks import cr_faint_curves, poloka_tracks, score_trail_truth, streak_inject, trail_mining
 
 
 def test_curator_bright_proposals_ignore_nonfinite_pixels():
@@ -12,7 +12,7 @@ def test_curator_bright_proposals_ignore_nonfinite_pixels():
     data[0, 0] = np.inf
     data[5, 5] = np.nan
 
-    proposals = curate_trail_truth._bright_components(data, 5.0, 20, 2.0, 4)
+    proposals = trail_mining._bright_components(data, 5.0, 20, 2.0, 4)
 
     assert proposals
     assert proposals[0]["n_mask_px"] >= 20
@@ -24,7 +24,7 @@ def test_curator_line_stats_ignore_nonfinite_background_samples():
     data[35, :] = np.nan
     data[85, :] = 1.0
 
-    stats = curate_trail_truth._independent_line_stats(data, (60.0, 60.0), (1.0, 0.0), data.shape)
+    stats = trail_mining._independent_line_stats(data, (60.0, 60.0), (1.0, 0.0), data.shape)
 
     assert stats is not None
     assert np.isfinite(stats["support_px"])
@@ -127,7 +127,7 @@ def test_curator_all_invalid_axes_have_explicit_finite_veto_values():
     data[:, 3] = np.nan
     data[4, :] = np.nan
 
-    column_sigma, row_sigma = curate_trail_truth._column_and_row_noise(data)
+    column_sigma, row_sigma = trail_mining._column_and_row_noise(data)
 
     assert np.isinf(column_sigma[3])
     assert np.isinf(row_sigma[4])
@@ -139,9 +139,9 @@ def test_curator_zero_noise_axes_remain_in_veto_baseline():
     data = np.zeros((20, 20), dtype=np.float32)
     data[:, 7] = np.where(np.arange(20) % 2, -2.0, 2.0)
 
-    column_sigma, _ = curate_trail_truth._column_and_row_noise(data)
+    column_sigma, _ = trail_mining._column_and_row_noise(data)
 
-    assert curate_trail_truth._axis_noise_baseline(column_sigma) == 0.0
+    assert trail_mining._axis_noise_baseline(column_sigma) == 0.0
     assert column_sigma[7] > 0.0
 
 

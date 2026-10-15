@@ -41,9 +41,9 @@ import yaml
 from scipy import ndimage as ndi
 
 from benchmarks._internals import detect_streaks_houghpeaks
-from benchmarks.curate_trail_truth import clip_line_to_shape
 from benchmarks.poloka_tracks import finite_robust_rms, poloka_satellite_mask
 from benchmarks.production_inputs import capture_detector_inputs, streak_config
+from benchmarks.trail_mining import clip_line_to_shape
 from weightmask.config import default_config_text
 from weightmask.streaks import detect_streaks, persistent_axis_mask
 from weightmask.utils import paths_alias

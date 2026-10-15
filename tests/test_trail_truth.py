@@ -21,16 +21,18 @@ import pytest
 
 from benchmarks.curate_trail_truth import (
     SCHEMA,
-    _angle_between,
     _connected_groups,
+    find_chip_replicas,
+    write_fixture,
+)
+from benchmarks.trail_mining import (
     _normalise_normal,
+    angle_between,
     ccd_to_mosaic,
     clip_line_to_shape,
-    find_chip_replicas,
     geometry_from_header,
     line_to_mosaic,
     longest_support_run,
-    write_fixture,
 )
 from weightmask.contract import QualityBit
 from weightmask.mef import _streak_catalog
@@ -212,7 +214,7 @@ def test_lines_on_opposite_sides_do_not_look_identical():
     right = line_to_mosaic([1000.0, 500.0], [0.0, 1.0], negative)
     assert left is not None and right is not None
     # Parallel, but on opposite sides of the mosaic centre.
-    assert _angle_between(left["normal"], right["normal"]) == pytest.approx(0.0, abs=1e-9)
+    assert angle_between(left["normal"], right["normal"]) == pytest.approx(0.0, abs=1e-9)
     assert left["offset_deg"] > 0.0 > right["offset_deg"]
     assert abs(left["offset_deg"]) == pytest.approx(abs(right["offset_deg"]), rel=1e-9)
     # Flipping both members jointly keeps them distinct: the pair is 2000 px
@@ -294,9 +296,9 @@ def test_normalise_normal_canonicalises_sign():
 
 
 def test_angle_between_is_sign_insensitive():
-    assert _angle_between((1.0, 0.0), (-1.0, 0.0)) == pytest.approx(0.0)
-    assert _angle_between((1.0, 0.0), (0.0, 1.0)) == pytest.approx(90.0)
-    assert _angle_between((1.0, 0.0), (math.cos(0.1), math.sin(0.1))) == pytest.approx(math.degrees(0.1))
+    assert angle_between((1.0, 0.0), (-1.0, 0.0)) == pytest.approx(0.0)
+    assert angle_between((1.0, 0.0), (0.0, 1.0)) == pytest.approx(90.0)
+    assert angle_between((1.0, 0.0), (math.cos(0.1), math.sin(0.1))) == pytest.approx(math.degrees(0.1))
 
 
 def test_longest_support_run_finds_the_ridge():
