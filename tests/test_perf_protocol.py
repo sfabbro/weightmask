@@ -301,7 +301,7 @@ def test_megacam_protocol_reports_warm_stats_and_correctness_gate(tmp_path, monk
     monkeypatch.setattr(perf_megacam, "_process_one_exposure", process)
     monkeypatch.setattr(
         perf_megacam,
-        "_compare_products",
+        "compare_products",
         lambda *_args, **_kwargs: {"ok": True},
     )
     protocol = perf_megacam._run_protocol(

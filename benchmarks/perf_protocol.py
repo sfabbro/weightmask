@@ -20,6 +20,7 @@ THREAD_VARIABLES = (
     "BLIS_NUM_THREADS",
 )
 MIN_REPEATS = 5
+ARMS = ("baseline", "treatment")
 FIXED_THREAD_ENVIRONMENT = {name: "1" for name in THREAD_VARIABLES}
 
 
@@ -81,6 +82,46 @@ def cache_directory(root: str | Path, cache_state: str, arm: str, repetition: in
 
 def cleanup_cache_directory(path: str | Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
+
+
+def run_protocol(run_arm, output_root: str | Path, *, repeats: int, seed: int) -> tuple[list, dict, list[dict]]:
+    """Prewarm each arm, then time an interleaved baseline/treatment schedule.
+
+    ``run_arm(arm, output_dir, cache_dir)`` performs one run and returns
+    ``(elapsed_s, result)``. Each arm's first timed run uses a private cold cache
+    directory that is deleted afterwards; later runs share the arm's warm one.
+    Returns the schedule, the cold/warm samples per arm and one record per timed run.
+    """
+    schedule = interleaved_schedule(repeats, seed=seed, arms=ARMS, cold_repetitions=1)
+    output_root = Path(output_root)
+    cache_root = output_root / "cache"
+    for arm in ARMS:
+        prewarm = output_root / f"prewarm-{arm}"
+        run_arm(arm, prewarm, cache_directory(cache_root, "warm", arm, 0))
+        shutil.rmtree(prewarm, ignore_errors=True)
+    samples = {cache: {arm: [] for arm in ARMS} for cache in ("cold", "warm")}
+    runs = []
+    for repetition, arm in schedule:
+        cache = "warm" if samples["cold"][arm] else "cold"
+        cache_dir = cache_directory(cache_root, cache, arm, repetition)
+        output_dir = output_root / f"run-{repetition}-{arm}"
+        try:
+            elapsed, result = run_arm(arm, output_dir, cache_dir)
+        finally:
+            if cache == "cold":
+                cleanup_cache_directory(cache_dir)
+        samples[cache][arm].append(float(elapsed))
+        runs.append(
+            {
+                "arm": arm,
+                "cache": cache,
+                "repetition": repetition,
+                "elapsed_s": float(elapsed),
+                "output_dir": output_dir,
+                "result": result,
+            }
+        )
+    return schedule, samples, runs
 
 
 def logical_config_hash(path: str | Path, ephemeral_paths=()) -> str:

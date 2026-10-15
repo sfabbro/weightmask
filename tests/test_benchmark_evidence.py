@@ -15,6 +15,7 @@ from benchmarks import (
     exposure_time,
     perf_megacam,
     poloka_tracks,
+    products,
     streak_inject,
     streak_recall_floor,
     streak_stage_sweep,
@@ -295,7 +296,7 @@ def test_product_comparison_is_symmetric_over_expected_files(tmp_path):
     _named_product(np.ones((2, 2), dtype=np.float32)).writeto(baseline / "run.weight.fits")
     _named_product(np.ones((2, 2), dtype=np.uint32), "MASK").writeto(baseline / "run.mask.fits")
 
-    report = perf_megacam._compare_products(current, baseline)
+    report = products.compare_products(current, baseline)
 
     assert report["missing_in_this"] == ["run.mask.fits"]
     assert report["missing_in_baseline"] == []
@@ -311,7 +312,7 @@ def test_product_comparison_requires_explicit_expected_product_manifest(tmp_path
     for directory in (current, baseline):
         _named_product(np.ones((2, 2), dtype=np.float32)).writeto(directory / "run.weight.fits")
 
-    report = perf_megacam._compare_products(current, baseline, expected_files=["run.weight.fits", "run.mask.fits"])
+    report = products.compare_products(current, baseline, expected_files=["run.weight.fits", "run.mask.fits"])
 
     assert report["missing_in_this"] == ["run.mask.fits"]
     assert report["missing_in_baseline"] == ["run.mask.fits"]
@@ -327,7 +328,7 @@ def test_product_comparison_rejects_unrequested_new_current_product(tmp_path):
     _named_product(np.ones((2, 2), dtype=np.float32), "MASK").writeto(current / "run.mask.fits")
     _named_product(np.ones((2, 2), dtype=np.float32)).writeto(baseline / "run.weight.fits")
 
-    report = perf_megacam._compare_products(current, baseline, expected_files=["run.weight.fits"])
+    report = products.compare_products(current, baseline, expected_files=["run.weight.fits"])
 
     assert report["unexpected_in_this"] == ["run.mask.fits"]
     assert report["ok"] is False
@@ -352,7 +353,7 @@ def test_product_comparison_rejects_positional_hdu_mispairing(tmp_path):
     write(current / "run.weight.fits", ("A", "B"))
     write(baseline / "run.weight.fits", ("B", "A"))
 
-    report = perf_megacam._compare_products(current, baseline)
+    report = products.compare_products(current, baseline)
 
     assert report["different"] == 1
     assert any("ordering" in problem for problem in report["details"][0]["problems"])
@@ -371,7 +372,7 @@ def test_product_comparison_checks_contract_metadata(tmp_path):
         hdu.header["WMSEM"] = semantics
         hdu.writeto(directory / "run.weight.fits")
 
-    report = perf_megacam._compare_products(current, baseline)
+    report = products.compare_products(current, baseline)
 
     assert report["different"] == 1
     assert any("metadata" in problem for problem in report["details"][0]["problems"])
@@ -388,7 +389,7 @@ def test_product_comparison_rejects_incompatible_semantics_even_when_headers_mat
         hdu.header["WMSEM"] = "normalized_weight_0_to_1"
         hdu.writeto(directory / "run.ivar.fits")
 
-    report = perf_megacam._compare_products(current, baseline, expected_files=["run.ivar.fits"])
+    report = products.compare_products(current, baseline, expected_files=["run.ivar.fits"])
 
     assert report["ok"] is False
     assert "incompatible" in report["details"][0]["problems"][0]
@@ -405,7 +406,7 @@ def test_product_comparison_requires_declared_contract_semantics(tmp_path):
         hdu.header.remove("WMSEM")
         hdu.writeto(directory / "run.weight.fits")
 
-    report = perf_megacam._compare_products(current, baseline, expected_files=["run.weight.fits"])
+    report = products.compare_products(current, baseline, expected_files=["run.weight.fits"])
 
     assert report["ok"] is False
     assert "missing WMART/WMSEM" in report["details"][0]["problems"][0]
@@ -435,7 +436,7 @@ def test_product_comparison_rejects_shape_dtype_and_pixel_mutations(tmp_path, mu
     _named_product(baseline_data, "MASK").writeto(baseline / "run.mask.fits")
     _named_product(current_data, "MASK").writeto(current / "run.mask.fits")
 
-    report = perf_megacam._compare_products(current, baseline, expected_files=["run.mask.fits"])
+    report = products.compare_products(current, baseline, expected_files=["run.mask.fits"])
 
     assert report["ok"] is False
     assert any(needle in problem.lower() for problem in report["details"][0]["problems"])
@@ -460,7 +461,7 @@ def test_product_comparison_rejects_duplicate_hdu_identity(tmp_path):
     write(current / "run.weight.fits")
     write(baseline / "run.weight.fits")
 
-    report = perf_megacam._compare_products(current, baseline)
+    report = products.compare_products(current, baseline)
 
     assert report["different"] == 1
     assert "duplicate" in report["details"][0]["problems"][0].lower()
@@ -485,7 +486,7 @@ def test_product_comparison_rejects_duplicate_extname_with_distinct_ccd_ids(tmp_
     write(current / "run.weight.fits")
     write(baseline / "run.weight.fits")
 
-    report = perf_megacam._compare_products(current, baseline)
+    report = products.compare_products(current, baseline)
 
     assert report["ok"] is False
     assert "duplicate" in report["details"][0]["problems"][0].lower()
@@ -499,7 +500,7 @@ def test_product_comparison_rejects_empty_product_files(tmp_path):
     fits.PrimaryHDU().writeto(current / "run.weight.fits")
     fits.PrimaryHDU().writeto(baseline / "run.weight.fits")
 
-    report = perf_megacam._compare_products(current, baseline, expected_files=["run.weight.fits"])
+    report = products.compare_products(current, baseline, expected_files=["run.weight.fits"])
 
     assert report["ok"] is False
     assert "nonempty" in report["details"][0]["problems"][0]
@@ -522,7 +523,7 @@ def test_product_comparison_retains_blank_primary_contract_metadata(tmp_path):
     write(current / "run.weight.fits", "1")
     write(baseline / "run.weight.fits", "2")
 
-    report = perf_megacam._compare_products(current, baseline)
+    report = products.compare_products(current, baseline)
 
     assert report["ok"] is False
     assert "primary metadata" in report["details"][0]["problems"][0]
@@ -559,7 +560,7 @@ def test_product_comparison_ignores_compression_transport_cards_for_supported_dt
     with fitsio.FITS(str(current / "run.weight.fits.fz"), "rw") as handle:
         handle[1].write_key("ZSIMPLE", True)
 
-    report = perf_megacam._compare_products(current, baseline)
+    report = products.compare_products(current, baseline)
 
     assert report["ok"] is True
 
@@ -575,7 +576,7 @@ def test_product_comparison_ignores_structural_comment_and_extend_cards(tmp_path
         hdu.header.add_comment(comment)
         hdu.writeto(directory / "run.weight.fits")
 
-    report = perf_megacam._compare_products(current, baseline)
+    report = products.compare_products(current, baseline)
 
     assert report["ok"] is True
 
@@ -590,7 +591,7 @@ def test_product_comparison_does_not_hide_domain_zeropt_metadata(tmp_path):
         hdu.header["ZEROPT"] = zeropt
         hdu.writeto(directory / "run.weight.fits")
 
-    report = perf_megacam._compare_products(current, baseline)
+    report = products.compare_products(current, baseline)
 
     assert report["ok"] is False
     assert "ZEROPT" in report["details"][0]["problems"][0]
@@ -604,7 +605,7 @@ def test_product_comparison_rejects_float_dtype_change(tmp_path):
     _named_product(np.ones((2, 2), dtype=np.float32)).writeto(baseline / "run.weight.fits")
     _named_product(np.ones((2, 2), dtype=np.float64)).writeto(current / "run.weight.fits")
 
-    report = perf_megacam._compare_products(current, baseline)
+    report = products.compare_products(current, baseline)
 
     assert report["ok"] is False
     assert "dtype" in report["details"][0]["problems"][0]
@@ -612,7 +613,7 @@ def test_product_comparison_rejects_float_dtype_change(tmp_path):
 
 def test_expected_product_manifest_matches_cli_individual_mask_names():
     records = [{"safe_id": "run"}]
-    names = perf_megacam._expected_product_names(records, workers=1, flat=None, write_mask=True, all_products=True)
+    names = products.expected_product_names(records, workers=1, flat=None, write_mask=True, all_products=True)
     assert "run.w1.weight.bad.fits" in names
     assert "run.w1.bad.fits" not in names
     assert "run.w1.mask.fits" in names
@@ -620,8 +621,8 @@ def test_expected_product_manifest_matches_cli_individual_mask_names():
 
 def test_expected_product_manifest_respects_mask_write_flag():
     records = [{"safe_id": "run"}]
-    without = perf_megacam._expected_product_names(records, workers=1, flat=None, write_mask=False, all_products=False)
-    with_mask = perf_megacam._expected_product_names(records, workers=1, flat=None, write_mask=True, all_products=False)
+    without = products.expected_product_names(records, workers=1, flat=None, write_mask=False, all_products=False)
+    with_mask = products.expected_product_names(records, workers=1, flat=None, write_mask=True, all_products=False)
     assert "run.w1.mask.fits" not in without
     assert "run.w1.mask.fits" in with_mask
 
@@ -668,10 +669,10 @@ def test_requested_worker_products_exist_before_baseline_comparison(tmp_path):
         }
 
     with (
-        patch.object(perf_megacam, "_validate_megacam", return_value=(True, None)),
+        patch.object(perf_megacam, "validate_megacam", return_value=(True, None)),
         patch.object(perf_megacam, "_process_one_exposure", side_effect=process),
-        patch.object(perf_megacam, "_compare_products", side_effect=compare),
-        patch("weightmask.mef._resolve_max_workers", side_effect=lambda workers, _: workers),
+        patch.object(perf_megacam, "compare_products", side_effect=compare),
+        patch.object(perf_megacam, "resolve_max_workers", side_effect=lambda workers, _: workers),
     ):
         assert (
             perf_megacam.main(
@@ -711,7 +712,7 @@ def test_product_comparison_ignores_blank_compressed_primary(tmp_path):
     write(current / "run.weight.fits.fz")
     write(baseline / "run.weight.fits.fz")
 
-    report = perf_megacam._compare_products(current, baseline)
+    report = products.compare_products(current, baseline)
 
     assert report["ok"] is True
 
@@ -727,9 +728,9 @@ def test_product_comparison_numeric_tolerance_is_dtype_aware_and_bounded(tmp_pat
     _named_product(base, kind.upper()).writeto(baseline / filename)
     rtol, atol = DOCUMENTED_FLOAT_TOLERANCES[kind]
     _named_product(base + np.float32(0.5 * (atol + rtol)), kind.upper()).writeto(current / filename)
-    assert perf_megacam._compare_products(current, baseline)["ok"] is True
+    assert products.compare_products(current, baseline)["ok"] is True
     _named_product(base + np.float32(4 * (atol + rtol)), kind.upper()).writeto(current / filename, overwrite=True)
-    assert perf_megacam._compare_products(current, baseline)["ok"] is False
+    assert products.compare_products(current, baseline)["ok"] is False
 
 
 def test_weight_pull_rejects_missing_or_ambiguous_product_match():
@@ -891,7 +892,7 @@ def test_perf_failed_hdus_are_a_failure_and_sweep_preserves_flat(tmp_path):
         patch.object(perf_megacam, "OUT_DIR", tmp_path / "outputs"),
         patch.object(perf_megacam, "resolve_exposures", return_value=[rec]),
         patch.object(perf_megacam, "_process_one_exposure", side_effect=process),
-        patch.object(perf_megacam, "_validate_megacam", return_value=(True, None)),
+        patch.object(perf_megacam, "validate_megacam", return_value=(True, None)),
     ):
         code = perf_megacam.main(["--flat", str(flat), "--no-cprofile", "--config-set", "variance.default_gain=2"])
     assert code == 1

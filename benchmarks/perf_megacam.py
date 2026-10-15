@@ -21,42 +21,40 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import cProfile
 import io
 import json
 import os
 import platform
 import pstats
-import shutil
+import resource
 import statistics
 import sys
 import threading
 import time
 from pathlib import Path
 
+import fitsio
+import numpy as np
+import yaml
+
+import weightmask.process as proc_mod
 from benchmarks import perf_protocol
-from benchmarks.download_data import download_http, quarantine_invalid_file, validate_case_file
+from benchmarks._internals import resolve_max_workers
+from benchmarks.megacam_download import exptime_of_file, resolve_exposures, validate_megacam
+from benchmarks.products import compare_products, expected_product_names
 from benchmarks.release_evidence import sha256
+from weightmask import cli, mef
+from weightmask.cli import determine_output_paths
+from weightmask.config import default_config_sha256, default_config_text
+from weightmask.utils import paths_alias
 
 ROOT = Path(__file__).resolve().parents[1]
-
-PERF_DATA_DIR = ROOT / "benchmark_data" / "megacam" / "perf"
 OUT_DIR = ROOT / "test_outputs" / "perf"
-EXPOSURES_JSON = OUT_DIR / "exposures.json"
 PERF_JSON = OUT_DIR / "megacam_perf.json"
 PERF_MD = OUT_DIR / "megacam_perf.md"
 CPROFILE_TXT = OUT_DIR / "cprofile_hdu.txt"
-CONFIG_PATH = ROOT / "weightmask.yml"
-FLAT_FILE = PERF_DATA_DIR / "flat_08Bm01_r.fits.fz"
-
-BASE_WHERE = (
-    "Observation.collection = 'CFHT' AND Observation.instrument_name = 'MegaPrime' AND Observation.type = 'OBJECT'"
-)
-BASE_SELECT = (
-    "SELECT TOP {top} Plane.publisherID FROM caom2.Plane AS Plane "
-    "JOIN caom2.Observation AS Observation ON Plane.obsID = Observation.obsID "
-    "WHERE {where} ORDER BY Plane.publisherID"
-)
 
 # Plan-ordered stage keys (Step 2). Aggregator tolerates missing keys.
 STAGE_KEYS = [
@@ -75,274 +73,8 @@ STAGE_KEYS = [
 ]
 
 
-def _safe_id(publisher_id: str) -> str:
-    """Map a publisherID (IVO URI or plain CADC id) to a filename-safe id."""
-    s = str(publisher_id).strip()
-    if "/" in s:
-        s = s.split("/")[-1]
-    if "?" in s:
-        s = s.split("?")[-1]
-    return s
-
-
-def _validate_megacam(path: Path) -> tuple[bool, str | None]:
-    """Reuse the manifest INSTRUME/DETECTOR check via validate_case_file."""
-    return validate_case_file({"expected_instrument": "MegaPrime", "expected_detector": "MegaCam"}, str(path))
-
-
-def _exptime_of_file(path: Path) -> float | None:
-    try:
-        import fitsio
-    except Exception:
-        return None
-    try:
-        with fitsio.FITS(str(path)) as hdul:
-            # Prefer first 2-D science HDU, fall back to primary.
-            for hdu in hdul[1:]:
-                try:
-                    hdr = hdu.read_header()
-                except Exception:
-                    continue
-                if "EXPTIME" in hdr:
-                    try:
-                        return float(hdr["EXPTIME"])
-                    except (TypeError, ValueError):
-                        continue
-            try:
-                hdr0 = hdul[0].read_header()
-                if "EXPTIME" in hdr0:
-                    return float(hdr0["EXPTIME"])
-            except Exception:
-                pass
-    except Exception as e:
-        print(f"  EXPTIME read failed for {path}: {e}")
-        return None
-    return None
-
-
-def _query_candidates(top: int, with_time_filter: bool):
-    """Run the manifest-proven CAOM2 query; returns (results_table, used_filter)."""
-    from astroquery.cadc import Cadc
-
-    cadc = Cadc()
-    if with_time_filter:
-        # Plan literal first attempt (camelCase). Known to fail with
-        # "Column: [timeExposure] not found in TapSchema"; caller falls back.
-        where = BASE_WHERE + " AND Plane.timeExposure > 500"
-    else:
-        where = BASE_WHERE
-    query = BASE_SELECT.format(top=top, where=where)
-    results = cadc.exec_sync(query)
-    return cadc, results
-
-
-def _resolve_with_server_prefilter(top: int):
-    """Efficient candidate query using the real TAP column Plane.time_exposure.
-
-    The plan's ``Plane.timeExposure`` predicate is invalid (TAP error
-    "Column: [timeExposure] not found in TapSchema"); the schema column is
-    ``time_exposure`` (verified via TAP_SCHEMA.columns). This keeps the
-    plan's server-side prefilter intent while the client-side EXPTIME>=500
-    header check remains the binding gate.
-    """
-    from astroquery.cadc import Cadc
-
-    cadc = Cadc()
-    where = BASE_WHERE + " AND Plane.time_exposure > 500"
-    query = BASE_SELECT.format(top=top, where=where)
-    results = cadc.exec_sync(query)
-    return cadc, results
-
-
-def resolve_exposures(force: bool = False) -> list[dict]:
-    """Pin 10 long exposures; write and return the exposures.json records.
-
-    CANFAR jobs pre-stage a job-local exposures.json (1-3 manifest records);
-    any non-empty reuse with all files present is honored, not just the
-    10-exposure baseline.
-    """
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    PERF_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if EXPOSURES_JSON.exists() and not force:
-        try:
-            records = json.loads(EXPOSURES_JSON.read_text())
-            if isinstance(records, list) and len(records) >= 1:
-                ok = True
-                for rec in records:
-                    fp = ROOT / rec.get("file", "")
-                    if not fp.exists():
-                        ok = False
-                        break
-                if ok:
-                    print(f"Reusing pinned exposures from {EXPOSURES_JSON}")
-                    return records
-                print("Pinned exposures incomplete (missing files); re-resolving.")
-        except Exception as e:
-            print(f"Could not reuse {EXPOSURES_JSON}: {e}; re-resolving.")
-
-    # Step 1 order: first attempt with the plan-literal predicate to confirm
-    # the TAP error, then fall back per the contingency.
-    cadc = None
-    results = None
-    try:
-        cadc, results = _query_candidates(30, with_time_filter=True)
-        print("  Plan-literal Plane.timeExposure query unexpectedly succeeded.")
-    except Exception as e:
-        print(f"  Plan-literal timeExposure predicate failed as expected: {e}")
-        print("  Falling back: server prefilter on Plane.time_exposure > 500")
-        print("  (schema-verified column; client EXPTIME>=500 remains the gate).")
-        cadc, results = _resolve_with_server_prefilter(30)
-
-    publisher_ids = [str(v) for v in list(results["publisherID"])]
-    print(f"  Candidate publisherIDs: {len(publisher_ids)}")
-
-    # Prefer calibrated 'p' products; dedupe by observation (numeric prefix)
-    # so o/p pairs of one observation count once. Keep publisherID order.
-    seen_obs: set[str] = set()
-    ordered: list[str] = []
-    deferred_o: list[str] = []
-    for pid in publisher_ids:
-        safe = _safe_id(pid)
-        obs = safe[:-1] if safe and safe[-1] in ("o", "p") else safe
-        if obs in seen_obs:
-            continue
-        if safe.endswith("p"):
-            ordered.append(pid)
-            seen_obs.add(obs)
-        else:
-            deferred_o.append(pid)
-    for pid in deferred_o:
-        safe = _safe_id(pid)
-        obs = safe[:-1] if safe and safe[-1] in ("o", "p") else safe
-        if obs not in seen_obs:
-            ordered.append(pid)
-            seen_obs.add(obs)
-
-    # Resolve data URLs in candidate order (single get_data_urls call).
-    url_by_pid: dict[str, str] = {}
-    try:
-        urls = cadc.get_data_urls(results)
-        for pid, url in zip(publisher_ids, urls):
-            url_by_pid[pid] = url
-    except Exception as e:
-        print(f"  get_data_urls failed: {e}")
-
-    kept: list[dict] = []
-    tried: set[str] = set(ordered)
-
-    def _try_candidates(cands: list[str]) -> None:
-        for pid in cands:
-            if len(kept) >= 10:
-                break
-            safe = _safe_id(pid)
-            out_path = PERF_DATA_DIR / f"{safe}.fits.fz"
-            url = url_by_pid.get(pid)
-            if out_path.exists():
-                print(f"[{len(kept) + 1}/10] Exists: {safe}")
-            else:
-                if url is None:
-                    # Single-row fallback: query this publisherID for its URL.
-                    try:
-                        from astroquery.cadc import Cadc as _Cadc
-
-                        c2 = _Cadc()
-                        q1 = (
-                            "SELECT TOP 1 Plane.publisherID FROM caom2.Plane AS Plane "
-                            f"WHERE Plane.publisherID = '{pid}'"
-                        )
-                        r1 = c2.exec_sync(q1)
-                        u1 = c2.get_data_urls(r1)
-                        url = u1[0] if u1 else None
-                    except Exception as e:
-                        print(f"  URL resolve failed for {pid}: {e}")
-                        continue
-                # Proven direct-pub path for calibrated 'p' products (download_cadc).
-                candidates = []
-                if safe.endswith("p"):
-                    candidates.append(f"https://www.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/data/pub/CFHT/{safe}.fits.fz")
-                if url is not None:
-                    candidates.append(url)
-                ok = False
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                for cand in candidates:
-                    if download_http(cand, out_path):
-                        ok = True
-                        break
-                if not ok:
-                    continue
-            valid, reason = _validate_megacam(out_path)
-            if not valid:
-                print(f"  Validation failed for {safe}: {reason}")
-                quarantine_invalid_file(out_path)
-                continue
-            exptime = _exptime_of_file(out_path)
-            print(f"  {safe}: EXPTIME={exptime}")
-            if exptime is None or exptime < 500:
-                print(f"  Skipping {safe}: EXPTIME {exptime} < 500 s.")
-                continue
-            try:
-                size = out_path.stat().st_size
-            except OSError:
-                size = 0
-            kept.append(
-                {
-                    "publisherID": pid,
-                    "safe_id": safe,
-                    "file": str(out_path.relative_to(ROOT)),
-                    "exptime": float(exptime),
-                    "size_bytes": int(size),
-                }
-            )
-            print(f"  Kept [{len(kept)}/10]: {safe} ({exptime:.1f}s)")
-
-    _try_candidates(ordered)
-    if len(kept) < 10:
-        print(f"Only {len(kept)}/10 after TOP-30; extending to TOP-100.")
-        _, results100 = _resolve_with_server_prefilter(100)
-        pids100 = [str(v) for v in list(results100["publisherID"])]
-        try:
-            urls100 = cadc.get_data_urls(results100)
-            for pid, url in zip(pids100, urls100):
-                url_by_pid.setdefault(pid, url)
-        except Exception as e:
-            print(f"  get_data_urls(TOP-100) failed: {e}")
-        extra: list[str] = []
-        seen2 = set(tried)
-        # Rebuild order preference for the TOP-100 list.
-        for pid in pids100:
-            if pid in seen2:
-                continue
-            safe = _safe_id(pid)
-            obs = safe[:-1] if safe and safe[-1] in ("o", "p") else safe
-            if safe.endswith("p") and obs not in {k["safe_id"][:-1] for k in kept}:
-                extra.append(pid)
-                seen2.add(pid)
-        for pid in pids100:
-            if pid in seen2:
-                continue
-            safe = _safe_id(pid)
-            if safe.endswith("p"):
-                extra.append(pid)
-                seen2.add(pid)
-        for pid in pids100:
-            if pid in seen2:
-                continue
-            extra.append(pid)
-        _try_candidates(extra)
-
-    if len(kept) < 10:
-        raise SystemExit(f"Could only pin {len(kept)}/10 long exposures; aborting.")
-    kept = kept[:10]
-    EXPOSURES_JSON.write_text(json.dumps(kept, indent=2) + "\n")
-    print(f"Wrote {EXPOSURES_JSON} with {len(kept)} exposures.")
-    return kept
-
-
 def _install_timing_collector():
     """Wrap process_image (both bindings) to record per-HDU timings."""
-    import weightmask.mef as mef_mod
-    import weightmask.process as proc_mod
-
     records: list[dict] = []
     lock = threading.Lock()
     orig = proc_mod.process_image
@@ -365,8 +97,8 @@ def _install_timing_collector():
         return result
 
     proc_mod.process_image = wrapper
-    mef_mod.process_image = wrapper
-    return records, orig, proc_mod, mef_mod
+    mef.process_image = wrapper
+    return records, orig, proc_mod, mef
 
 
 def _uninstall_timing_collector(orig, proc_mod, mef_mod):
@@ -389,8 +121,6 @@ def _set_dotted(container: dict, dotted: str, value) -> None:
 
 def _parse_config_sets(pairs: list[str] | None) -> dict:
     """Parse repeatable ``dotted.key=value`` (values YAML-parsed, deep via _set_dotted)."""
-    import yaml as _yaml
-
     overrides: dict = {}
     for pair in pairs or []:
         if "=" not in pair:
@@ -400,7 +130,7 @@ def _parse_config_sets(pairs: list[str] | None) -> dict:
         if not dotted:
             raise SystemExit(f"--config-set needs dotted.key=value, got {pair!r}")
         try:
-            value = _yaml.safe_load(raw)
+            value = yaml.safe_load(raw)
         except Exception:
             value = raw
         _set_dotted(overrides, dotted, value)
@@ -431,17 +161,9 @@ def _process_one_exposure(
     hdu_limit: int = 0,
     all_products: bool = False,
 ) -> dict:
-    import argparse as _ap
-
-    import fitsio
-    import yaml
-
-    from weightmask import cli, mef
-
     in_path = ROOT / rec["file"]
     safe = rec["safe_id"]
-    with open(CONFIG_PATH) as fh:
-        config = yaml.safe_load(fh)
+    config = yaml.safe_load(default_config_text())
     if config_overrides:
         config = _deep_merge(config, config_overrides)
     hdul_input = fitsio.FITS(str(in_path), "r")
@@ -474,7 +196,7 @@ def _process_one_exposure(
     output_dir = Path(output_dir or OUT_DIR)
     output_dir.mkdir(parents=True, exist_ok=True)
     write_all = bool(all_products)
-    args = _ap.Namespace(
+    args = argparse.Namespace(
         output_map=str(output_dir / f"{tag}.weight.fits"),
         output_mask=str(output_dir / f"{tag}.mask.fits") if (write_mask or write_all) else None,
         output_invvar=str(output_dir / f"{tag}.ivar.fits") if write_all else None,
@@ -484,7 +206,6 @@ def _process_one_exposure(
         max_workers=workers,
         tile_size=1024,
     )
-    from weightmask.cli import determine_output_paths
 
     paths = determine_output_paths(args, str(in_path), config)
     if not write_all:
@@ -496,13 +217,7 @@ def _process_one_exposure(
 
     hdul_flat = fitsio.FITS(str(flat), "r") if flat else None
     records, orig, proc_mod, mef_mod = _install_timing_collector()
-    try:
-        import resource as _resource
-
-        cpu_start = _resource.getrusage(_resource.RUSAGE_SELF)
-        cpu_start_s = float(cpu_start.ru_utime + cpu_start.ru_stime)
-    except Exception:
-        cpu_start_s = None
+    cpu_start = resource.getrusage(resource.RUSAGE_SELF)
     t0 = time.perf_counter()
     try:
         n_ok = mef.process_all_hdus(
@@ -518,16 +233,10 @@ def _process_one_exposure(
         )
     finally:
         wall = time.perf_counter() - t0
-        try:
-            import resource as _resource
-
-            _ru = _resource.getrusage(_resource.RUSAGE_SELF)
-            # Linux ru_maxrss is KiB; macOS reports bytes.
-            _rss_kb = float(_ru.ru_maxrss) / 1024.0 if sys.platform == "darwin" else float(_ru.ru_maxrss)
-            _cpu_now = float(_ru.ru_utime + _ru.ru_stime)
-            _cpu_s = _cpu_now - cpu_start_s if cpu_start_s is not None else 0.0
-        except Exception:
-            _rss_kb, _cpu_s = 0.0, 0.0
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        # Linux ru_maxrss is KiB; macOS reports bytes.
+        rss_kb = float(usage.ru_maxrss) / 1024.0 if sys.platform == "darwin" else float(usage.ru_maxrss)
+        cpu_s = float(usage.ru_utime + usage.ru_stime) - float(cpu_start.ru_utime + cpu_start.ru_stime)
         _uninstall_timing_collector(orig, proc_mod, mef_mod)
         try:
             hdul_input.close()
@@ -567,15 +276,13 @@ def _process_one_exposure(
         "wall_s": float(wall),
         "mpix": float(mpix),
         "stage_totals": stage_totals,
-        "peak_rss_kb": float(_rss_kb),
+        "peak_rss_kb": rss_kb,
         "rss_basis": "process-lifetime-high-water",
-        "cpu_s": float(_cpu_s),
+        "cpu_s": cpu_s,
     }
 
 
 def _aggregate_report(per_exp: list[dict], total_wall: float, *, extra_header: dict | None = None) -> dict:
-    import os as _os
-
     totals: dict[str, float] = {}
     n_hdus = 0
     mpix_total = 0.0
@@ -618,7 +325,7 @@ def _aggregate_report(per_exp: list[dict], total_wall: float, *, extra_header: d
     header = {
         "arch": platform.machine(),
         "platform": platform.platform(),
-        "cpu_count": _os.cpu_count(),
+        "cpu_count": os.cpu_count(),
         "config": "weightmask.yml",
         "n_exposures": len(per_exp),
         "n_hdus": n_hdus,
@@ -645,7 +352,7 @@ def _provenance(records: list[dict], config_overrides: dict, flat: str | None, t
         path = ROOT / record["file"] if not Path(record["file"]).is_absolute() else Path(record["file"])
         if path.exists():
             inputs.append({"path": str(path), "sha256": sha256(path)})
-    configuration = [{"path": str(CONFIG_PATH), "sha256": sha256(CONFIG_PATH)}]
+    configuration = [{"path": "weightmask/weightmask.yml", "sha256": default_config_sha256()}]
     if flat and Path(flat).exists():
         configuration.append({"path": str(Path(flat)), "sha256": sha256(flat)})
     return {
@@ -657,8 +364,6 @@ def _provenance(records: list[dict], config_overrides: dict, flat: str | None, t
 
 
 def _protocol_overrides(config_overrides: dict, cache_dir: Path) -> dict:
-    import copy
-
     overrides = copy.deepcopy(config_overrides)
     _set_dotted(overrides, "flat_masking.bad_mask_cache_dir", str(cache_dir))
     return overrides
@@ -679,69 +384,35 @@ def _run_protocol(
 ) -> dict:
     repeats = perf_protocol.validate_repeats(repeats)
     treatment_workers = workers if treatment_workers is None else treatment_workers
-    schedule = perf_protocol.interleaved_schedule(
-        repeats,
-        seed=seed,
-        arms=("baseline", "treatment"),
-        cold_repetitions=1,
-    )
-    protocol_root = OUT_DIR / "protocol" / f"workers-{workers}-vs-{treatment_workers}"
-    runs: list[dict] = []
-    samples = {"cold": {"baseline": [], "treatment": []}, "warm": {"baseline": [], "treatment": []}}
-    for arm in ("baseline", "treatment"):
-        arm_workers = workers if arm == "baseline" else treatment_workers
-        warm_cache = perf_protocol.cache_directory(protocol_root / "cache", "warm", arm, 0)
-        prewarm_dir = protocol_root / f"prewarm-{arm}"
-        for record in records:
+
+    def run_arm(arm, output_dir, cache_dir):
+        started = time.perf_counter()
+        per_exposure = [
             _process_one_exposure(
                 record,
-                arm_workers,
-                output_dir=prewarm_dir,
+                workers if arm == "baseline" else treatment_workers,
+                output_dir=output_dir,
                 include_worker_tag=False,
                 flat=flat,
                 write_mask=write_mask,
-                config_overrides=_protocol_overrides(config_overrides, warm_cache),
+                config_overrides=_protocol_overrides(config_overrides, cache_dir),
                 hdu_limit=hdu_limit,
                 all_products=all_products,
             )
-        shutil.rmtree(prewarm_dir, ignore_errors=True)
-    for repetition, arm in schedule:
-        cache = "cold" if not any(run["arm"] == arm for run in runs) else "warm"
-        cache_dir = perf_protocol.cache_directory(protocol_root / "cache", cache, arm, repetition)
-        run_dir = protocol_root / f"run-{repetition}-{arm}"
-        started = time.perf_counter()
-        try:
-            arm_workers = workers if arm == "baseline" else treatment_workers
-            per_exposure = [
-                _process_one_exposure(
-                    record,
-                    arm_workers,
-                    output_dir=run_dir,
-                    include_worker_tag=False,
-                    flat=flat,
-                    write_mask=write_mask,
-                    config_overrides=_protocol_overrides(config_overrides, cache_dir),
-                    hdu_limit=hdu_limit,
-                    all_products=all_products,
-                )
-                for record in records
-            ]
-        finally:
-            if cache == "cold":
-                perf_protocol.cleanup_cache_directory(cache_dir)
-        elapsed = time.perf_counter() - started
-        samples[cache][arm].append(elapsed)
-        runs.append(
-            {
-                "arm": arm,
-                "cache": cache,
-                "repetition": repetition,
-                "elapsed_s": float(elapsed),
-                "output_dir": str(run_dir),
-                "per_exposure": per_exposure,
-            }
-        )
+            for record in records
+        ]
+        return time.perf_counter() - started, per_exposure
 
+    protocol_root = OUT_DIR / "protocol" / f"workers-{workers}-vs-{treatment_workers}"
+    schedule, samples, runs = perf_protocol.run_protocol(run_arm, protocol_root, repeats=repeats, seed=seed)
+    expected = expected_product_names(
+        records,
+        workers=workers,
+        flat=flat,
+        write_mask=write_mask,
+        all_products=all_products,
+        include_worker_tag=False,
+    )
     correctness = True
     for repetition in range(repeats):
         arms = [run for run in runs if run["repetition"] == repetition]
@@ -749,38 +420,15 @@ def _run_protocol(
             correctness = False
             continue
         left, right = arms
-        expected = _expected_product_names(
-            records,
-            workers=workers,
-            flat=flat,
-            write_mask=write_mask,
-            all_products=all_products,
-            include_worker_tag=False,
+        correctness = correctness and bool(
+            compare_products(left["output_dir"], right["output_dir"], expected_files=expected)["ok"]
         )
-        comparison = _compare_products(
-            Path(left["output_dir"]),
-            Path(right["output_dir"]),
-            expected_files=expected,
-        )
-        correctness = correctness and bool(comparison["ok"])
     for arm in ("baseline", "treatment"):
         arm_runs = [run for run in runs if run["arm"] == arm]
         if arm_runs:
-            reference = Path(arm_runs[0]["output_dir"])
+            reference = arm_runs[0]["output_dir"]
             correctness = correctness and all(
-                _compare_products(
-                    Path(run["output_dir"]),
-                    reference,
-                    expected_files=_expected_product_names(
-                        records,
-                        workers=workers,
-                        flat=flat,
-                        write_mask=write_mask,
-                        all_products=all_products,
-                        include_worker_tag=False,
-                    ),
-                )["ok"]
-                for run in arm_runs[1:]
+                compare_products(run["output_dir"], reference, expected_files=expected)["ok"] for run in arm_runs[1:]
             )
     perf_protocol.require_correctness_equivalence({"baseline": correctness, "treatment": correctness})
     warm_treatment = [run for run in runs if run["arm"] == "treatment" and run["cache"] == "warm"]
@@ -808,7 +456,7 @@ def _run_protocol(
             "correctness_equivalent": True,
             "selected": {"arm": "treatment", "cache": "warm", "repetition": selected["repetition"]},
         },
-        "representative": selected["per_exposure"],
+        "representative": selected["result"],
         "total_wall_s": float(selected["elapsed_s"]),
     }
 
@@ -887,15 +535,8 @@ def _run_cprofile_first_hdu(
     config_overrides: dict | None = None,
     hdu_limit: int = 0,
 ) -> str:
-    import fitsio
-    import yaml
-
-    from weightmask import cli
-    from weightmask.process import process_image as _orig
-
     in_path = ROOT / first_rec["file"]
-    with open(CONFIG_PATH) as fh:
-        config = yaml.safe_load(fh)
+    config = yaml.safe_load(default_config_text())
     if config_overrides:
         config = _deep_merge(config, config_overrides)
     hdul = fitsio.FITS(str(in_path), "r")
@@ -905,7 +546,6 @@ def _run_cprofile_first_hdu(
         if hdu_limit > 0:
             hdus = hdus[:hdu_limit]
         mid = hdus[len(hdus) // 2]
-        import numpy as np
 
         sci = np.ascontiguousarray(hdul[mid].read())
         hdr = hdul[mid].read_header()
@@ -916,7 +556,7 @@ def _run_cprofile_first_hdu(
             hdul_flat.close()
     pr = cProfile.Profile()
     pr.enable()
-    _orig(sci, hdr, flat_data, config, 1024)
+    proc_mod.process_image(sci, hdr, flat_data, config, 1024)
     pr.disable()
     buf = io.StringIO()
     ps = pstats.Stats(pr, stream=buf).sort_stats("cumulative")
@@ -926,375 +566,6 @@ def _run_cprofile_first_hdu(
     return (
         f"single HDU (exposure {first_rec['safe_id']} hdu {mid} flat={bool(flat)}) top-40 cumulative -> {out_txt.name}"
     )
-
-
-_PRODUCT_TOLERANCE_POLICY = {
-    "inverse_variance": {"relative_floor": 2e-6, "absolute_floor": 1e-7, "ulp_factor": 8},
-    "normalized_weight": {"relative_floor": 2e-6, "absolute_floor": 1e-6, "ulp_factor": 8},
-    "weight": {"relative_floor": 2e-6, "absolute_floor": 1e-6, "ulp_factor": 8},
-    "confidence": {"relative_floor": 2e-6, "absolute_floor": 1e-6, "ulp_factor": 8},
-    "sky": {"relative_floor": 2e-6, "absolute_floor": 1e-4, "ulp_factor": 8},
-}
-_HEADER_IGNORED = {"CHECKSUM", "DATASUM", "DATE", "WMGENID", "EXTNAME", "COMMENT", "HISTORY", "EXTEND"}
-_COMPRESSION_HEADER_KEYS = {
-    "ZIMAGE",
-    "ZSIMPLE",
-    "ZTENSION",
-    "ZBITPIX",
-    "ZNAXIS",
-    "ZPCOUNT",
-    "ZGCOUNT",
-    "ZCMPTYPE",
-    "ZQUANTIZ",
-    "ZDITHER0",
-}
-_COMPRESSION_HEADER_PREFIXES = ("ZNAXIS", "ZTILE", "ZNAME", "ZVAL")
-_STRUCTURAL_HEADER_KEYS = {
-    "SIMPLE",
-    "XTENSION",
-    "BITPIX",
-    "NAXIS",
-    "PCOUNT",
-    "GCOUNT",
-    "TFIELDS",
-}
-
-
-def _numeric_tolerances(kind: str, dtype) -> tuple[float, float]:
-    """Return dtype-aware limits for reproducible floating-point products.
-
-    Floors cover the documented product quantisation; the ULP term covers the
-    rounding incurred when a product is written at the compared dtype.
-    """
-    import numpy as np
-
-    policy = _PRODUCT_TOLERANCE_POLICY[kind]
-    dtype = np.dtype(dtype)
-    if not np.issubdtype(dtype, np.floating):
-        raise TypeError(f"numeric tolerance requires a floating dtype, got {dtype}")
-    epsilon = np.finfo(dtype).eps
-    return (
-        max(float(policy["relative_floor"]), float(policy["ulp_factor"]) * epsilon),
-        max(float(policy["absolute_floor"]), float(policy["ulp_factor"]) * epsilon),
-    )
-
-
-def _expected_product_names(
-    records: list[dict],
-    *,
-    workers: int,
-    flat: str | None,
-    write_mask: bool,
-    all_products: bool,
-    out_suffix: str = "",
-    file_tag: str = "",
-    include_worker_tag: bool = True,
-) -> set[str]:
-    names = set()
-    for record in records:
-        worker_tag = f".w{workers}" if include_worker_tag else ""
-        tag = f"{record['safe_id']}{out_suffix}{file_tag}{worker_tag}"
-        if flat:
-            tag += ".flat"
-        suffixes = [".weight.fits"]
-        if write_mask or all_products:
-            suffixes.append(".mask.fits")
-        if all_products:
-            suffixes.extend(
-                [
-                    ".ivar.fits",
-                    ".sky.fits",
-                    ".weight_raw.fits",
-                    ".weight.bad.fits",
-                    ".weight.sat.fits",
-                    ".weight.cr.fits",
-                    ".weight.obj.fits",
-                    ".weight.streak.fits",
-                    ".weight.nodata.fits",
-                ]
-            )
-        names.update(f"{tag}{suffix}" for suffix in suffixes)
-    return names
-
-
-def _product_files(directory: Path, since: float | None) -> dict[str, Path]:
-    files = {}
-    for path in sorted(Path(directory).glob("*")):
-        if not path.is_file() or not path.name.endswith((".fits", ".fits.fz")):
-            continue
-        if since is not None:
-            try:
-                if path.stat().st_mtime < since - 1.0:
-                    continue
-            except OSError:
-                continue
-        files[path.name] = path
-    return files
-
-
-def _header_value(value):
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace").strip()
-    return value.strip() if isinstance(value, str) else value
-
-
-def _hdu_identity(header, index: int, *, ignore_extname: bool = False):
-    extname = _header_value(header.get("EXTNAME"))
-    ccd = None
-    for key in ("CCDNAME", "CCDNAM", "CCDID", "CHIPID"):
-        value = _header_value(header.get(key))
-        if value not in (None, ""):
-            ccd = str(value).upper()
-            break
-    if ignore_extname:
-        extname = None
-    if extname not in (None, ""):
-        return ("EXTNAME", str(extname).upper())
-    if ccd not in (None, ""):
-        return ("CCD", ccd)
-    return None
-
-
-def _header_metadata(header):
-    result = {}
-    for key in header.keys():
-        key = str(key).upper()
-        if (
-            key in _HEADER_IGNORED
-            or key in _STRUCTURAL_HEADER_KEYS
-            or key in _COMPRESSION_HEADER_KEYS
-            or key.startswith("NAXIS")
-            or key.startswith(_COMPRESSION_HEADER_PREFIXES)
-        ):
-            continue
-        if key.startswith(("TTYPE", "TUNIT", "TFORM")):
-            continue
-        result[key] = _header_value(header[key])
-    return result
-
-
-def _product_kind(path: Path, header) -> str:
-    filename = path.name.lower()
-    artifact = str(_header_value(header.get("WMART")) or "").lower()
-    if (
-        artifact == "quality_mask"
-        or ".mask." in filename
-        or any(
-            token in filename
-            for token in (
-                ".bad.",
-                ".sat.",
-                ".cr.",
-                ".obj.",
-                ".streak.",
-                ".nodata.",
-                "_bad_",
-                "_sat_",
-                "_cr_",
-                "_obj_",
-                "_streak_",
-                "_nodata_",
-            )
-        )
-    ):
-        return "mask"
-    if artifact == "inverse_variance" or ".ivar." in filename:
-        return "inverse_variance"
-    if artifact == "confidence" or "confidence" in filename:
-        return "confidence"
-    if artifact == "sky" or artifact == "sky_mesh" or ".sky." in filename:
-        return "sky"
-    if artifact == "weight" and ".weight_raw." in filename:
-        return "weight"
-    return "normalized_weight"
-
-
-def _semantic_problem(path: Path, header, kind: str) -> str | None:
-    artifact = _header_value(header.get("WMART"))
-    semantics = _header_value(header.get("WMSEM"))
-    if artifact is None or semantics is None:
-        return f"{path.name} is missing WMART/WMSEM contract metadata for {kind}"
-    artifact = str(artifact or "").lower()
-    semantics = str(semantics or "")
-    allowed = {
-        "mask": {
-            ("quality_mask", "named_quality_bits"),
-            ("bad_mask", "boolean_mask"),
-            ("saturation_mask", "boolean_mask"),
-            ("cosmic_ray_mask", "boolean_mask"),
-            ("object_mask", "boolean_mask"),
-            ("streak_mask", "boolean_mask"),
-            ("nodata_mask", "boolean_mask"),
-        },
-        "inverse_variance": {("inverse_variance", "inverse_variance_adu^-2")},
-        "normalized_weight": {("weight", "masked_inverse_variance"), ("weight", "inverse_variance_adu^-2")},
-        "weight": {("weight", "masked_inverse_variance"), ("weight", "inverse_variance_adu^-2")},
-        "confidence": {
-            ("confidence", "normalized_weight_0_to_1"),
-            ("confidence", "normalized_weight_0_to_100"),
-        },
-        "sky": {("sky", "background_adu"), ("sky_mesh", "background_adu")},
-    }
-    if (artifact, semantics) not in allowed[kind]:
-        return f"{path.name} declares incompatible {artifact}/{semantics} metadata for {kind}"
-    return None
-
-
-def _read_product_records(handle, *, ignore_extname: bool):
-    records = []
-    primary_metadata = {}
-    for index, hdu in enumerate(handle):
-        header = hdu.read_header()
-        info = hdu.get_info()
-        dims = tuple(info.get("dims") or ())
-        if index == 0 and not dims and header.get("XTENSION") is None:
-            primary_metadata = _header_metadata(header)
-            continue
-        identity = _hdu_identity(header, index, ignore_extname=ignore_extname)
-        if identity is None:
-            raise ValueError(f"HDU {index} has no authoritative EXTNAME or CCD identity")
-        records.append(
-            {
-                "index": index,
-                "header": header,
-                "dims": dims,
-                "identity": identity,
-            }
-        )
-    if not records:
-        raise ValueError("product file contains no nonempty authoritative HDUs")
-    return records, primary_metadata
-
-
-def _identity_map(records, side: str):
-    result = {}
-    for record in records:
-        identity = record["identity"]
-        if identity in result:
-            raise ValueError(f"duplicate HDU identity {identity} in {side}")
-        result[identity] = record
-    return result
-
-
-def _compare_product_file(path: Path, base: Path, *, ignore_extname: bool) -> list[str]:
-    import fitsio
-    import numpy as np
-
-    with fitsio.FITS(str(path)) as f_new, fitsio.FITS(str(base)) as f_base:
-        new_records, new_primary_metadata = _read_product_records(f_new, ignore_extname=ignore_extname)
-        base_records, base_primary_metadata = _read_product_records(f_base, ignore_extname=ignore_extname)
-        problems = []
-        if new_primary_metadata != base_primary_metadata:
-            changed = sorted(set(new_primary_metadata) | set(base_primary_metadata))
-            changed = [key for key in changed if new_primary_metadata.get(key) != base_primary_metadata.get(key)]
-            problems.append(f"primary metadata differs: {', '.join(changed)}")
-        if len(new_records) != len(base_records):
-            problems.append(f"hdu count {len(new_records)} != {len(base_records)}")
-        new_order = [record["identity"] for record in new_records]
-        base_order = [record["identity"] for record in base_records]
-        if new_order != base_order:
-            problems.append(f"HDU ordering differs: {new_order} vs {base_order}")
-        new_by_identity = _identity_map(new_records, "current")
-        base_by_identity = _identity_map(base_records, "baseline")
-        for identity in sorted(set(new_by_identity) | set(base_by_identity), key=str):
-            new = new_by_identity.get(identity)
-            old = base_by_identity.get(identity)
-            if new is None or old is None:
-                problems.append(f"HDU identity missing: {identity}")
-                continue
-            if new["dims"] != old["dims"]:
-                problems.append(f"HDU {identity} shape {new['dims']} vs {old['dims']}")
-                continue
-            kind = _product_kind(path, new["header"])
-            semantic_problem = _semantic_problem(path, new["header"], kind)
-            if semantic_problem:
-                problems.append(semantic_problem)
-            baseline_semantic_problem = _semantic_problem(base, old["header"], _product_kind(base, old["header"]))
-            if baseline_semantic_problem:
-                problems.append(baseline_semantic_problem)
-            metadata_new = _header_metadata(new["header"])
-            metadata_old = _header_metadata(old["header"])
-            if metadata_new != metadata_old:
-                changed = sorted(set(metadata_new) | set(metadata_old))
-                changed = [key for key in changed if metadata_new.get(key) != metadata_old.get(key)]
-                problems.append(f"HDU {identity} metadata differs: {', '.join(changed)}")
-            if not new["dims"]:
-                continue
-            data_new = f_new[new["index"]].read()
-            data_old = f_base[old["index"]].read()
-            if kind == "mask":
-                if data_new.dtype != data_old.dtype:
-                    problems.append(f"HDU {identity} dtype {data_new.dtype} vs {data_old.dtype}")
-                    continue
-                equal = np.array_equal(data_new, data_old)
-            else:
-                if not np.issubdtype(data_new.dtype, np.floating) or not np.issubdtype(data_old.dtype, np.floating):
-                    problems.append(f"HDU {identity} requires floating dtype, got {data_new.dtype} vs {data_old.dtype}")
-                    continue
-                if data_new.dtype != data_old.dtype:
-                    problems.append(f"HDU {identity} dtype {data_new.dtype} vs {data_old.dtype}")
-                    continue
-                rtol, atol = _numeric_tolerances(kind, data_new.dtype)
-                equal = np.allclose(data_new, data_old, rtol=rtol, atol=atol, equal_nan=True)
-            if not equal:
-                if kind == "mask":
-                    differing = int(np.count_nonzero(data_new != data_old))
-                else:
-                    differing = int(
-                        np.count_nonzero(~np.isclose(data_new, data_old, rtol=rtol, atol=atol, equal_nan=True))
-                    )
-                problems.append(f"HDU {identity} {kind} differs at {differing} pixel(s)")
-    return problems
-
-
-def _compare_products(
-    this_dir: Path,
-    baseline_dir: Path,
-    *,
-    expected_files: list[str] | set[str] | None = None,
-    since: float | None = None,
-    ignore_extname: bool = False,
-) -> dict:
-    current = _product_files(Path(this_dir), since)
-    baseline = _product_files(Path(baseline_dir), None)
-    current_names = set(current)
-    baseline_names = set(baseline)
-    expected = set(expected_files) if expected_files is not None else current_names | baseline_names
-    missing_in_current = expected - current_names
-    missing_in_baseline = expected - baseline_names
-    unexpected_in_this = current_names - expected
-    unexpected_in_baseline = baseline_names - expected
-    report: dict = {
-        "expected_file_count": len(expected),
-        "file_count": len(current_names & expected),
-        "identical": 0,
-        "different": 0,
-        "missing": sorted(missing_in_baseline),
-        "missing_in_baseline": sorted(missing_in_baseline),
-        "missing_in_this": sorted(missing_in_current),
-        "unexpected_in_this": sorted(unexpected_in_this),
-        "unexpected_in_baseline": sorted(unexpected_in_baseline),
-        "details": [],
-    }
-    for name in sorted(expected & current_names & baseline_names):
-        try:
-            problems = _compare_product_file(current[name], baseline[name], ignore_extname=ignore_extname)
-        except Exception as exc:
-            problems = [f"read failed: {exc}"]
-        if problems:
-            report["different"] += 1
-            report["details"].append({"file": name, "problems": problems})
-        else:
-            report["identical"] += 1
-    report["ok"] = not (
-        report["different"]
-        or report["missing_in_baseline"]
-        or report["missing_in_this"]
-        or report["unexpected_in_this"]
-        or report["unexpected_in_baseline"]
-        or not report["expected_file_count"]
-    )
-    return report
 
 
 def main(argv=None) -> int:
@@ -1358,7 +629,7 @@ def main(argv=None) -> int:
         action="append",
         default=[],
         metavar="dotted.key=value",
-        help="Repeatable config override (values YAML-parsed, deep-merged over weightmask.yml).",
+        help="Repeatable config override (values YAML-parsed, deep-merged over the packaged config).",
     )
     args = ap.parse_args(argv)
     thread_env = perf_protocol.thread_environment(os.environ)
@@ -1381,8 +652,6 @@ def main(argv=None) -> int:
     if compare_dir is not None and compare_dir.resolve() == OUT_DIR.resolve():
         raise SystemExit("--compare-baseline and --out-dir cannot be the same directory")
     if args.exposure_file:
-        from weightmask.utils import paths_alias
-
         if args.force_resolve:
             ap.error("--exposure-file and --force-resolve cannot be combined")
         records = []
@@ -1390,7 +659,7 @@ def main(argv=None) -> int:
             path = Path(value).resolve()
             if any(paths_alias(path, rec["file"]) for rec in records):
                 ap.error(f"duplicate --exposure-file: {path}")
-            valid, reason = _validate_megacam(path)
+            valid, reason = validate_megacam(path)
             if not valid:
                 ap.error(f"--exposure-file validation failed for {path}: {reason}")
             records.append(
@@ -1398,7 +667,7 @@ def main(argv=None) -> int:
                     "publisherID": None,
                     "safe_id": path.name.removesuffix(".fz").removesuffix(".fits"),
                     "file": str(path),
-                    "exptime": _exptime_of_file(path),
+                    "exptime": exptime_of_file(path),
                     "size_bytes": path.stat().st_size,
                 }
             )
@@ -1434,7 +703,7 @@ def main(argv=None) -> int:
     if flat:
         if not Path(flat).exists():
             raise SystemExit(f"--flat file not found: {flat}")
-        valid, reason = _validate_megacam(flat)
+        valid, reason = validate_megacam(flat)
         if not valid:
             raise SystemExit(f"--flat validation failed: {reason}")
         (OUT_DIR / "flats.json").write_text(json.dumps({"file": os.path.relpath(flat, ROOT)}, indent=2) + "\n")
@@ -1485,14 +754,13 @@ def main(argv=None) -> int:
             print(f"WARNING: {e['safe_id']}: processed {e['nhdus_processed']}/{e['nhdus_expected']}")
 
     # (b) scaling sweep on first exposure only (untagged runs; tagged variants reuse it).
-    from weightmask.mef import _resolve_max_workers
 
     sweep: dict[str, float] = {}
     first = records[0]
     n_first = per_exp[0]["nhdus_expected"]
     if not args.tag:
         for w in (1, 2, 4, 8):
-            eff = _resolve_max_workers(w, n_first)
+            eff = resolve_max_workers(w, n_first)
             print(f"--- sweep workers={w} (eff={eff}) on {first['safe_id']} ---")
             if w == 1:
                 sweep["1"] = float(per_exp[0]["wall_s"])
@@ -1573,7 +841,7 @@ def main(argv=None) -> int:
     if args.repeats >= perf_protocol.MIN_REPEATS:
         if not args.tag:
             for w in (2, 4, 8):
-                eff = _resolve_max_workers(w, n_first)
+                eff = resolve_max_workers(w, n_first)
                 protocol = _run_protocol(
                     [first],
                     1,
@@ -1634,7 +902,7 @@ def main(argv=None) -> int:
         report["protocol_reports"][name] = protocol["protocol"]
     if compare_dir is not None:
         print(f"--- comparing products against baseline {compare_dir} ---")
-        expected_files = _expected_product_names(
+        expected_files = expected_product_names(
             records,
             workers=1,
             flat=flat,
@@ -1644,9 +912,9 @@ def main(argv=None) -> int:
         )
         if not args.tag:
             for w in (2, 4, 8):
-                eff = _resolve_max_workers(w, n_first)
+                eff = resolve_max_workers(w, n_first)
                 expected_files.update(
-                    _expected_product_names(
+                    expected_product_names(
                         [first],
                         workers=eff,
                         flat=flat,
@@ -1657,7 +925,7 @@ def main(argv=None) -> int:
                 )
         if args.workers is not None and int(args.workers) != 1:
             expected_files.update(
-                _expected_product_names(
+                expected_product_names(
                     records,
                     workers=int(args.workers),
                     flat=flat,
@@ -1667,7 +935,7 @@ def main(argv=None) -> int:
                     file_tag=(f".{args.tag}" if args.tag else ""),
                 )
             )
-        comparison = _compare_products(
+        comparison = compare_products(
             OUT_DIR,
             compare_dir,
             expected_files=expected_files,

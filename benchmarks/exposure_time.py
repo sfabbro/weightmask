@@ -53,6 +53,7 @@ from pathlib import Path
 import fitsio
 
 from benchmarks import perf_protocol
+from benchmarks.products import compare_products
 from weightmask.config import default_config_text
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -253,65 +254,40 @@ def scaling(args, exposure, outdir, chips):
 
 
 def _arm_output_equivalent(output_dirs):
-    from benchmarks import perf_megacam
-
     if len(output_dirs) < 2:
         return True
     reference = output_dirs[0]
-    return all(perf_megacam._compare_products(path, reference)["ok"] for path in output_dirs[1:])
+    return all(compare_products(path, reference)["ok"] for path in output_dirs[1:])
 
 
 def comparison(args, exposure, outdir, chips, report_path=None):
     repeats = perf_protocol.validate_repeats(args.repeats)
     seed = int(getattr(args, "seed", 0))
-    schedule = perf_protocol.interleaved_schedule(
-        repeats,
-        seed=seed,
-        arms=("baseline", "treatment"),
-        cold_repetitions=1,
-    )
     environment = perf_protocol.thread_environment(os.environ)
     process_environment = os.environ.copy()
     process_environment.update(environment)
     print(f"timing:   {repeats} run(s) per arm; randomized seed={seed}; median/IQR/MAD reported\n", flush=True)
 
-    samples = {"cold": {"baseline": [], "treatment": []}, "warm": {"baseline": [], "treatment": []}}
-    parsed = {"baseline": [], "treatment": []}
-    output_dirs = {"baseline": [], "treatment": []}
-    config_paths = []
-    warm_cache_root = Path(outdir) / "cache"
-    for arm in ("baseline", "treatment"):
-        warm_cache = perf_protocol.cache_directory(warm_cache_root, "warm", arm, 0)
-        prewarm_id = f"prewarm-{arm}"
-        run_once(
+    def run_arm(arm, output_dir, cache_dir):
+        return run_once(
             exposure,
             arm == "treatment",
             outdir,
             environment=process_environment,
-            run_id=prewarm_id,
-            cache_dir=warm_cache,
+            run_id=output_dir.name,
+            cache_dir=cache_dir,
         )
-        shutil.rmtree(Path(outdir) / prewarm_id, ignore_errors=True)
-    for repetition, arm in schedule:
-        enable = arm == "treatment"
-        run_id = f"timed-{repetition}-{arm}"
-        cache = "cold" if not parsed[arm] else "warm"
-        cache_dir = perf_protocol.cache_directory(warm_cache_root, cache, arm, repetition)
-        try:
-            elapsed, stdout = run_once(
-                exposure,
-                enable,
-                outdir,
-                environment=process_environment,
-                run_id=run_id,
-                cache_dir=cache_dir,
-            )
-        finally:
-            if cache == "cold":
-                perf_protocol.cleanup_cache_directory(cache_dir)
-        samples[cache][arm].append(elapsed)
-        parsed[arm].append((repetition, elapsed, parse(stdout)))
-        output_dirs[arm].append(os.path.join(outdir, run_id, "on" if enable else "off"))
+
+    schedule, samples, runs = perf_protocol.run_protocol(run_arm, outdir, repeats=repeats, seed=seed)
+    parsed = {"baseline": [], "treatment": []}
+    output_dirs = {"baseline": [], "treatment": []}
+    config_paths = []
+    for run in runs:
+        enable = run["arm"] == "treatment"
+        run_id = run["output_dir"].name
+        parsed[run["arm"]].append((run["repetition"], run["elapsed_s"], parse(run["result"])))
+        output_dirs[run["arm"]].append(os.path.join(outdir, run_id, "on" if enable else "off"))
+        cache_dir = perf_protocol.cache_directory(Path(outdir) / "cache", run["cache"], run["arm"], run["repetition"])
         config_paths.append(make_config(outdir, enable, config_id=run_id, cache_dir=cache_dir))
 
     correctness = {arm: _arm_output_equivalent(paths) for arm, paths in output_dirs.items()}
